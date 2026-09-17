@@ -88,13 +88,22 @@ def register(mcp: FastMCP) -> None:
         collection: str,
         filters: dict[str, dict] | None = None,
         fields: list[str] | None = None,
+        sort_by: str | None = None,
+        sort_dir: str = "desc",
         limit: int = 50,
     ) -> list[dict]:
         """Query documents in a collection.
 
+        Backed by Cosmos DB: without sort_by, result order is NOT guaranteed
+        (not insertion order, not any stable order) -- limit without sort_by
+        returns an arbitrary subset, not "the most recent N."
+
         filters: {field_name: {"eq"|"gt"|"lt"|"in"|"contains": value}}, ANDed together.
         fields: project only these field names (plus id) to keep responses lean;
                 omit for full documents.
+        sort_by: field to order by; required if you need a deterministic "top N"
+                 (e.g. most recent).
+        sort_dir: "asc" or "desc" (default "desc"), only used with sort_by.
         """
         _get_schema_doc(collection)  # also guards against silently creating a container for a typo'd name
         container = cosmos_service.get_or_create_collection_container(collection)
@@ -103,6 +112,11 @@ def register(mcp: FastMCP) -> None:
         query = f"{select_clause} FROM c"
         if where_clause:
             query += f" WHERE {where_clause}"
+        if sort_by:
+            _validate_identifier(sort_by)
+            if sort_dir not in ("asc", "desc"):
+                raise ValueError(f"sort_dir must be 'asc' or 'desc', got {sort_dir!r}")
+            query += f" ORDER BY c.{sort_by} {sort_dir.upper()}"
         query += f" OFFSET 0 LIMIT {int(limit)}"
         return list(
             container.query_items(query=query, parameters=params, enable_cross_partition_query=True)
