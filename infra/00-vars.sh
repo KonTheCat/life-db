@@ -59,3 +59,12 @@ export MANAGED_IDENTITY="lifedb-identity"
 # Non-secret app config (secrets themselves live in Key Vault, see infra/07)
 export TELEGRAM_CHAT_ID="5113962030"
 export USER_TIMEZONE="America/New_York"
+
+# Multi-user (plan: life-db multi-user plan). Control-plane database in the
+# owner's Cosmos account; AuthKit domain and public base URL are set per
+# environment when AUTH_MODE is switched to multi (see infra/13-web-app.sh).
+export CONTROL_DATABASE="lifedb-control"
+export AUTH_MODE="${AUTH_MODE:-static}"
+export AUTHKIT_DOMAIN="${AUTHKIT_DOMAIN:-}"
+export MCP_BASE_URL="${MCP_BASE_URL:-}"
+export TELEGRAM_BOT_USERNAME="${TELEGRAM_BOT_USERNAME:-}"

@@ -73,6 +73,15 @@ list, RBAC roles, tool surface) and
 [service-bus-notifications-plan.md](service-bus-notifications-plan.md) for the
 notification delivery redesign.
 
+### Multi-user
+
+Each user gets their own Cosmos database and blob container, resolved from the
+caller's token in one place (`server/services/users.py`). Sign-in is WorkOS
+AuthKit (OAuth) beside the legacy static token. See
+[docs/multi-user-runbook.md](docs/multi-user-runbook.md) for what is built and
+the manual rollout steps, and `admin/users.py` for adding, disabling, exporting
+and deleting users.
+
 ### Layout
 
 ```
@@ -86,6 +95,7 @@ server/
 dispatcher/
   run.py                   Notification dispatcher job entrypoint
                             (receives one Service Bus message, delivers, exits)
+admin/users.py             User lifecycle script (add / list / disable / export / delete)
 infra/                     Numbered Azure CLI provisioning scripts + deploy.sh
 Dockerfile                 Single image; CMD runs the MCP server, the job
                             overrides the command to run dispatcher/run.py
