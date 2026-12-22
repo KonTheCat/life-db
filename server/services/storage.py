@@ -1,15 +1,22 @@
+import hashlib
 import os
+import re
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
+from azure.core import MatchConditions
+from azure.cosmos import exceptions as cosmos_exceptions
 from azure.identity import DefaultAzureCredential
-from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_blob_sas
+from azure.storage.blob import BlobSasPermissions, ContentSettings, BlobServiceClient, generate_blob_sas
 
 from services import cosmos as cosmos_service
 
 CONTAINER_NAME = "attachments"
 
 
+@lru_cache(maxsize=1)
 def _get_service_client() -> BlobServiceClient:
     conn_str = os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
     if conn_str:
@@ -17,12 +24,76 @@ def _get_service_client() -> BlobServiceClient:
     return BlobServiceClient(os.environ["AZURE_STORAGE_ACCOUNT_URL"], credential=DefaultAzureCredential())
 
 
+_container_ready = False
+
+
 def _get_container_client():
-    client = _get_service_client()
-    container = client.get_container_client(CONTAINER_NAME)
-    if not container.exists():
-        container.create_container()
+    global _container_ready
+    container = _get_service_client().get_container_client(CONTAINER_NAME)
+    if not _container_ready:
+        if not container.exists():
+            container.create_container()
+        _container_ready = True
     return container
+
+
+# User-delegation keys are valid up to 7 days. We cache one for 12h and refresh
+# when under 30 min remain, so SAS generation doesn't call Entra on every request.
+_DELEGATION_KEY_LIFETIME = timedelta(hours=12)
+_DELEGATION_KEY_MIN_REMAINING = timedelta(minutes=30)
+_delegation_lock = threading.Lock()
+_delegation_key = None
+_delegation_key_expiry: datetime | None = None
+
+
+def _get_delegation_key(service_client: BlobServiceClient, needed_until: datetime):
+    """Return a cached user-delegation key valid until at least `needed_until`."""
+    global _delegation_key, _delegation_key_expiry
+    with _delegation_lock:
+        now = datetime.now(timezone.utc)
+        if (
+            _delegation_key is None
+            or _delegation_key_expiry - now < _DELEGATION_KEY_MIN_REMAINING
+            or _delegation_key_expiry < needed_until
+        ):
+            # Start slightly in the past to tolerate clock skew.
+            expiry = now + _DELEGATION_KEY_LIFETIME
+            _delegation_key = service_client.get_user_delegation_key(now - timedelta(minutes=5), expiry)
+            _delegation_key_expiry = expiry
+        return _delegation_key
+
+
+def sas_url(
+    blob_name: str,
+    permission: BlobSasPermissions,
+    expiry_minutes: int,
+    content_disposition: str | None = None,
+) -> tuple[str, datetime]:
+    """Build a SAS URL for one blob. Returns (url, expiry)."""
+    service_client = _get_service_client()
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
+
+    kwargs: dict = {
+        "account_name": service_client.account_name,
+        "container_name": CONTAINER_NAME,
+        "blob_name": blob_name,
+        "permission": permission,
+        "expiry": expiry,
+    }
+    if content_disposition:
+        kwargs["content_disposition"] = content_disposition
+
+    account_key = getattr(getattr(service_client, "credential", None), "account_key", None)
+    if account_key:
+        # Local/Azurite path: shared-key SAS (Azurite doesn't support user-delegation SAS).
+        kwargs["account_key"] = account_key
+    else:
+        # Production path (plan §6/§8): user-delegation SAS via the managed
+        # identity's AAD token -- no long-lived account key involved.
+        kwargs["user_delegation_key"] = _get_delegation_key(service_client, expiry)
+
+    sas = generate_blob_sas(**kwargs)
+    return f"{service_client.url.rstrip('/')}/{CONTAINER_NAME}/{blob_name}?{sas}", expiry
 
 
 def _get_doc(collection: str, doc_id: str) -> dict:
@@ -30,27 +101,179 @@ def _get_doc(collection: str, doc_id: str) -> dict:
     return container.read_item(item=doc_id, partition_key=doc_id)
 
 
-def upload_attachment(
-    collection: str, doc_id: str, filename: str, content: bytes, content_type: str | None = None
-) -> dict:
+def _mutate_doc(collection: str, doc_id: str, mutate, retries: int = 5) -> dict:
+    """Read-modify-write a document with optimistic concurrency (etag), retrying on conflict."""
+    container = cosmos_service.get_or_create_collection_container(collection)
+    for _ in range(retries):
+        doc = container.read_item(item=doc_id, partition_key=doc_id)
+        mutate(doc)
+        try:
+            return container.replace_item(
+                item=doc_id,
+                body=doc,
+                etag=doc["_etag"],
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except cosmos_exceptions.CosmosAccessConditionFailedError:
+            continue
+    raise RuntimeError(f"could not update {collection}/{doc_id}: too many concurrent modifications")
+
+
+def record_attachment(collection: str, doc_id: str, metadata: dict) -> dict:
+    """Append attachment metadata to a document; idempotent on attachment id."""
+
+    def mutate(doc: dict) -> None:
+        attachments = doc.setdefault("attachments", [])
+        if not any(a["id"] == metadata["id"] for a in attachments):
+            attachments.append(metadata)
+
+    _mutate_doc(collection, doc_id, mutate)
+    return metadata
+
+
+UPLOAD_URL_MINUTES = 10
+MAX_TEXT_BYTES = 256 * 1024
+_MAX_FILENAME_LEN = 150
+
+
+def _validate_filename(filename: str) -> str:
+    name = filename.strip()
+    if not name or len(name) > _MAX_FILENAME_LEN:
+        raise ValueError(f"filename must be 1-{_MAX_FILENAME_LEN} characters")
+    if re.search(r"[/\\\x00-\x1f\x7f]", name) or name in {".", ".."}:
+        raise ValueError("filename must not contain path separators or control characters")
+    return name
+
+
+def create_upload(collection: str, doc_id: str, filename: str, content_type: str | None = None) -> dict:
+    """Issue a short-lived write-only SAS URL so the client can PUT a file straight to Blob Storage.
+
+    The bytes never pass through this server; call finalize_upload afterwards
+    to verify the blob and attach it to the document.
+    """
+    filename = _validate_filename(filename)
+    _get_doc(collection, doc_id)  # fail early if the document doesn't exist
     attachment_id = str(uuid.uuid4())
     blob_name = f"{collection}/{doc_id}/{attachment_id}-{filename}"
-    _get_container_client().upload_blob(blob_name, content, content_type=content_type)
+    url, expiry = sas_url(blob_name, BlobSasPermissions(create=True, write=True), UPLOAD_URL_MINUTES)
 
+    headers = {"x-ms-blob-type": "BlockBlob"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    header_args = " ".join(f'-H "{k}: {v}"' for k, v in headers.items())
+    return {
+        "attachment_id": attachment_id,
+        "url": url,
+        "method": "PUT",
+        "headers": headers,
+        "expires_at": expiry.isoformat(),
+        "curl_example": f'curl -sS -X PUT {header_args} --data-binary @<local_file> "<url>"',
+    }
+
+
+def finalize_upload(
+    collection: str,
+    doc_id: str,
+    attachment_id: str,
+    sha256: str | None = None,
+    tags: list[str] | None = None,
+    ocr_text: str | None = None,
+) -> dict:
+    """Verify an uploaded blob and record it on the document (idempotent)."""
+    for existing in list_attachments(collection, doc_id):
+        if existing["id"] == attachment_id:
+            return existing
+
+    container = _get_container_client()
+    prefix = f"{collection}/{doc_id}/{attachment_id}-"
+    blobs = list(container.list_blobs(name_starts_with=prefix))
+    if not blobs:
+        raise ValueError(
+            f"no uploaded file found for attachment '{attachment_id}' -- "
+            "PUT the file to the URL from create_upload first (it may also have expired)"
+        )
+    blob_name = blobs[0].name
+    blob_client = container.get_blob_client(blob_name)
+
+    if sha256:
+        digest = hashlib.sha256()
+        for chunk in blob_client.download_blob().chunks():
+            digest.update(chunk)
+        if digest.hexdigest() != sha256.lower():
+            blob_client.delete_blob()
+            raise ValueError("sha256 mismatch: uploaded file was corrupted or incomplete; blob deleted, upload again")
+
+    props = blob_client.get_blob_properties()
     metadata = {
         "id": attachment_id,
-        "filename": filename,
-        "content_type": content_type,
-        "size": len(content),
+        "filename": blob_name[len(prefix):],
+        "content_type": props.content_settings.content_type,
+        "size": props.size,
         "blob_name": blob_name,
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
     }
+    if tags:
+        metadata["tags"] = tags
+    if ocr_text:
+        metadata["ocr_text"] = ocr_text
+    return record_attachment(collection, doc_id, metadata)
 
-    doc_container = cosmos_service.get_or_create_collection_container(collection)
-    doc = _get_doc(collection, doc_id)
-    doc.setdefault("attachments", []).append(metadata)
-    doc_container.replace_item(item=doc_id, body=doc)
-    return metadata
+
+def upload_text_attachment(
+    collection: str, doc_id: str, filename: str, text: str, content_type: str = "text/plain"
+) -> dict:
+    """Store small text directly (server-side write); for anything else use create_upload."""
+    filename = _validate_filename(filename)
+    content = text.encode("utf-8")
+    if len(content) > MAX_TEXT_BYTES:
+        raise ValueError(f"text is {len(content)} bytes; max {MAX_TEXT_BYTES} -- use create_upload for larger files")
+    _get_doc(collection, doc_id)
+    attachment_id = str(uuid.uuid4())
+    blob_name = f"{collection}/{doc_id}/{attachment_id}-{filename}"
+    _get_container_client().upload_blob(
+        blob_name, content, content_settings=ContentSettings(content_type=f"{content_type}; charset=utf-8")
+    )
+    return record_attachment(
+        collection,
+        doc_id,
+        {
+            "id": attachment_id,
+            "filename": filename,
+            "content_type": f"{content_type}; charset=utf-8",
+            "size": len(content),
+            "blob_name": blob_name,
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+def get_download_urls(collection: str, doc_id: str, attachment_ids: list[str], expiry_minutes: int = 15) -> list[dict]:
+    """Read-only SAS download URLs (one per attachment) that name the file on download."""
+    by_id = {a["id"]: a for a in list_attachments(collection, doc_id)}
+    missing = [i for i in attachment_ids if i not in by_id]
+    if missing:
+        raise ValueError(f"no attachment(s) {missing} on {collection}/{doc_id}")
+    results = []
+    for attachment_id in attachment_ids:
+        a = by_id[attachment_id]
+        safe_name = a["filename"].replace('"', "")
+        url, expiry = sas_url(
+            a["blob_name"],
+            BlobSasPermissions(read=True),
+            expiry_minutes,
+            content_disposition=f'attachment; filename="{safe_name}"',
+        )
+        results.append(
+            {
+                "id": attachment_id,
+                "filename": a["filename"],
+                "content_type": a.get("content_type"),
+                "size": a.get("size"),
+                "url": url,
+                "expires_at": expiry.isoformat(),
+            }
+        )
+    return results
 
 
 def list_attachments(collection: str, doc_id: str) -> list[dict]:
@@ -66,43 +289,16 @@ def _find_attachment(collection: str, doc_id: str, attachment_id: str) -> dict:
 
 def get_attachment_link(collection: str, doc_id: str, attachment_id: str, expiry_minutes: int = 15) -> str:
     attachment = _find_attachment(collection, doc_id, attachment_id)
-    service_client = _get_service_client()
-    now = datetime.now(timezone.utc)
-    expiry = now + timedelta(minutes=expiry_minutes)
-
-    account_key = getattr(getattr(service_client, "credential", None), "account_key", None)
-    if account_key:
-        # Local/Azurite path: shared-key SAS (Azurite doesn't support user-delegation SAS).
-        sas = generate_blob_sas(
-            account_name=service_client.account_name,
-            container_name=CONTAINER_NAME,
-            blob_name=attachment["blob_name"],
-            account_key=account_key,
-            permission=BlobSasPermissions(read=True),
-            expiry=expiry,
-        )
-    else:
-        # Production path (plan §6/§8): user-delegation SAS via the managed
-        # identity's AAD token -- no long-lived account key involved.
-        delegation_key = service_client.get_user_delegation_key(now, expiry)
-        sas = generate_blob_sas(
-            account_name=service_client.account_name,
-            container_name=CONTAINER_NAME,
-            blob_name=attachment["blob_name"],
-            user_delegation_key=delegation_key,
-            permission=BlobSasPermissions(read=True),
-            expiry=expiry,
-        )
-
-    return f"{service_client.url}{CONTAINER_NAME}/{attachment['blob_name']}?{sas}"
+    url, _ = sas_url(attachment["blob_name"], BlobSasPermissions(read=True), expiry_minutes)
+    return url
 
 
 def delete_attachment(collection: str, doc_id: str, attachment_id: str) -> dict:
     attachment = _find_attachment(collection, doc_id, attachment_id)
     _get_container_client().delete_blob(attachment["blob_name"])
 
-    doc_container = cosmos_service.get_or_create_collection_container(collection)
-    doc = _get_doc(collection, doc_id)
-    doc["attachments"] = [a for a in doc.get("attachments", []) if a["id"] != attachment_id]
-    doc_container.replace_item(item=doc_id, body=doc)
+    def mutate(doc: dict) -> None:
+        doc["attachments"] = [a for a in doc.get("attachments", []) if a["id"] != attachment_id]
+
+    _mutate_doc(collection, doc_id, mutate)
     return {"deleted": attachment_id}

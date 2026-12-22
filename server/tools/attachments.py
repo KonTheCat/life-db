@@ -1,5 +1,3 @@
-import base64
-
 from fastmcp import FastMCP
 
 from services import storage as storage_service
@@ -7,16 +5,55 @@ from services import storage as storage_service
 
 def register(mcp: FastMCP) -> None:
     @mcp.tool
-    def upload_attachment(
+    def create_upload(collection: str, doc_id: str, filename: str, content_type: str | None = None) -> dict:
+        """Step 1 of uploading a file of any size: get a short-lived (10 min) write-only URL.
+
+        The file bytes must NOT pass through you. In your code-execution sandbox, PUT the
+        file directly to the returned url, e.g.:
+          curl -sS -X PUT -H "x-ms-blob-type: BlockBlob" -H "Content-Type: <type>" \
+               --data-binary @/path/to/file "<url>"
+        (send exactly the returned headers; a 201 response means success). Then call
+        finalize_upload with the returned attachment_id. Requires code-execution network
+        egress to *.blob.core.windows.net.
+        """
+        return storage_service.create_upload(collection, doc_id, filename, content_type)
+
+    @mcp.tool
+    def finalize_upload(
         collection: str,
         doc_id: str,
-        filename: str,
-        content_base64: str,
-        content_type: str | None = None,
+        attachment_id: str,
+        sha256: str | None = None,
+        tags: list[str] | None = None,
+        ocr_text: str | None = None,
     ) -> dict:
-        """Upload a file attachment to a document. content_base64: file bytes, base64-encoded."""
-        content = base64.b64decode(content_base64)
-        return storage_service.upload_attachment(collection, doc_id, filename, content, content_type)
+        """Step 2: after PUTting the file to the create_upload URL, attach it to the document.
+
+        Reads size and content type from the stored file. Pass sha256 (hex, computed in your
+        sandbox with sha256sum) to have the server verify integrity; on mismatch the file is
+        deleted. tags / ocr_text are optional and stored with the attachment for later search.
+        Safe to call again for the same attachment_id.
+        """
+        return storage_service.finalize_upload(collection, doc_id, attachment_id, sha256, tags, ocr_text)
+
+    @mcp.tool
+    def upload_text_attachment(
+        collection: str, doc_id: str, filename: str, text: str, content_type: str = "text/plain"
+    ) -> dict:
+        """Attach small text (<=256 KiB, e.g. notes, markdown, JSON, CSV) to a document directly.
+        For binary files or anything larger use create_upload + finalize_upload.
+        """
+        return storage_service.upload_text_attachment(collection, doc_id, filename, text, content_type)
+
+    @mcp.tool
+    def get_download_urls(collection: str, doc_id: str, attachment_ids: list[str], expiry_minutes: int = 15) -> list[dict]:
+        """Get short-lived read-only download URLs for one or more attachments.
+
+        Fetch them in your code-execution sandbox (curl -sS -o <filename> "<url>") instead of
+        reading content inline, e.g. to combine several files into a PDF. Requires sandbox
+        network egress to *.blob.core.windows.net.
+        """
+        return storage_service.get_download_urls(collection, doc_id, attachment_ids, expiry_minutes)
 
     @mcp.tool
     def list_attachments(collection: str, doc_id: str) -> list[dict]:
