@@ -1,8 +1,9 @@
 import os
+import threading
 from functools import lru_cache
 from typing import Any
 
-from azure.cosmos import ContainerProxy, CosmosClient, exceptions
+from azure.cosmos import ContainerProxy, CosmosClient, DatabaseProxy, exceptions
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.cosmosdb import CosmosDBManagementClient
 from azure.mgmt.cosmosdb.models import (
@@ -10,6 +11,8 @@ from azure.mgmt.cosmosdb.models import (
     SqlContainerCreateUpdateParameters,
     SqlContainerResource,
 )
+
+from services.users import UserContext
 
 SYSTEM_FIELDS = {"id", "_schemaVersion", "created_at", "updated_at", "attachments"}
 
@@ -81,73 +84,128 @@ def validate_against_schema(schema: dict, payload: dict, *, partial: bool) -> di
     return cleaned
 
 
-@lru_cache(maxsize=1)
-def get_client() -> CosmosClient:
-    """Prefer AAD auth (DefaultAzureCredential, e.g. `az login`) over a raw key.
+# A Cosmos account allows 500 databases + containers combined and the limit
+# cannot be raised. create_collection refuses past this many so existing users
+# keep headroom; placement of new users aims well below it (see provisioning).
+ACCOUNT_RESOURCE_LIMIT = 450
 
-    Set COSMOS_KEY only if data-plane RBAC isn't set up for your identity; AAD
-    is what's granted by `az cosmosdb sql role assignment create` in infra/05.
+
+class CapacityError(ValueError):
+    pass
+
+
+_clients: dict[str, CosmosClient] = {}
+_clients_lock = threading.Lock()
+
+
+def get_client(endpoint: str | None = None) -> CosmosClient:
+    """One client per Cosmos account endpoint, so tools never know which account they are on.
+
+    Prefer AAD auth (DefaultAzureCredential, e.g. `az login`) over a raw key.
+    Set COSMOS_KEY only if data-plane RBAC isn't set up for your identity; it
+    applies to the owner's account only.
     """
-    endpoint = os.environ["COSMOS_ENDPOINT"]
-    key = os.environ.get("COSMOS_KEY")
-    credential = key if key else DefaultAzureCredential()
-    return CosmosClient(endpoint, credential=credential)
+    endpoint = endpoint or os.environ["COSMOS_ENDPOINT"]
+    with _clients_lock:
+        if endpoint not in _clients:
+            key = os.environ.get("COSMOS_KEY") if endpoint == os.environ.get("COSMOS_ENDPOINT") else None
+            _clients[endpoint] = CosmosClient(endpoint, credential=key if key else DefaultAzureCredential())
+        return _clients[endpoint]
 
 
-@lru_cache(maxsize=1)
-def get_database():
-    database_name = os.environ.get("COSMOS_DATABASE_NAME", "personaldb-dev")
-    return get_client().get_database_client(database_name)
+def get_database(user: UserContext) -> DatabaseProxy:
+    return get_client(user.cosmos_endpoint).get_database_client(user.database)
 
 
-@lru_cache(maxsize=1)
-def _get_mgmt_client() -> CosmosDBManagementClient:
+@lru_cache(maxsize=8)
+def _get_mgmt_client(subscription_id: str) -> CosmosDBManagementClient:
     """ARM (control-plane) client, used only for container/database structural
     changes. Azure Cosmos DB's AAD data-plane RBAC explicitly does not cover
-    create/delete of containers or databases — only item-level operations —
+    create/delete of containers or databases -- only item-level operations --
     so dynamic collection creation has to go through ARM instead of the
     regular azure-cosmos SDK. See https://aka.ms/cosmos-native-rbac.
     """
-    return CosmosDBManagementClient(
-        DefaultAzureCredential(), os.environ["COSMOS_SUBSCRIPTION_ID"]
-    )
+    return CosmosDBManagementClient(DefaultAzureCredential(), subscription_id)
 
 
-_container_cache: dict[str, ContainerProxy] = {}
+def get_mgmt_client(user: UserContext) -> CosmosDBManagementClient:
+    subscription = user.subscription_id or os.environ["COSMOS_SUBSCRIPTION_ID"]
+    return _get_mgmt_client(subscription)
 
 
-def _cached_container(name: str) -> ContainerProxy:
-    if name not in _container_cache:
-        _container_cache[name] = get_database().get_container_client(name)
-    return _container_cache[name]
+# (endpoint, database, container) -> proxy. Keyed by database too, so two users
+# with the same collection name never share a cached client.
+_container_cache: dict[tuple[str, str, str], ContainerProxy] = {}
 
 
-def get_schemas_container() -> ContainerProxy:
-    return _cached_container("_schemas")
+def _cached_container(user: UserContext, name: str) -> ContainerProxy:
+    key = (user.cosmos_endpoint, user.database, name)
+    if key not in _container_cache:
+        _container_cache[key] = get_database(user).get_container_client(name)
+    return _container_cache[key]
 
 
-def get_notifications_container() -> ContainerProxy:
-    return _cached_container("_notifications")
+def get_schemas_container(user: UserContext) -> ContainerProxy:
+    return _cached_container(user, "_schemas")
 
 
-def get_search_index_container() -> ContainerProxy:
-    return _cached_container("_search_index")
+def get_notifications_container(user: UserContext) -> ContainerProxy:
+    return _cached_container(user, "_notifications")
 
 
-def get_or_create_collection_container(collection_name: str) -> ContainerProxy:
-    if collection_name in _container_cache:
-        return _container_cache[collection_name]
+def get_search_index_container(user: UserContext) -> ContainerProxy:
+    return _cached_container(user, "_search_index")
 
-    database = get_database()
-    container = database.get_container_client(collection_name)
+
+def get_schema_doc(user: UserContext, collection: str) -> dict:
+    """The schema record for a collection, or a ValueError.
+
+    Every tool that touches a collection goes through this first: it rejects
+    system names (so nothing can be pointed at `_schemas` and friends) and
+    unknown names (so a typo never creates a container or blob prefix).
+    """
+    if is_protected_collection_name(collection):
+        raise ValueError(f"'{collection}' is a reserved system name, not a collection")
+    try:
+        return get_schemas_container(user).read_item(item=collection, partition_key=collection)
+    except exceptions.CosmosResourceNotFoundError:
+        raise ValueError(f"no schema for collection '{collection}' -- call create_collection first")
+
+
+def count_account_resources(user: UserContext) -> int:
+    """Databases plus containers on the user's account (the quantity Cosmos caps at 500)."""
+    mgmt = get_mgmt_client(user)
+    rg, account = user.cosmos_resource_group, user.cosmos_account
+    total = 0
+    for db in mgmt.sql_resources.list_sql_databases(rg, account):
+        total += 1 + sum(1 for _ in mgmt.sql_resources.list_sql_containers(rg, account, db.name))
+    return total
+
+
+def ensure_capacity(user: UserContext) -> None:
+    used = count_account_resources(user)
+    if used >= ACCOUNT_RESOURCE_LIMIT:
+        raise CapacityError(
+            f"this storage account is at {used} of {ACCOUNT_RESOURCE_LIMIT} allowed databases and "
+            "collections; no more collections can be created until some are deleted"
+        )
+
+
+def get_or_create_collection_container(user: UserContext, collection_name: str) -> ContainerProxy:
+    if is_protected_collection_name(collection_name):
+        raise ValueError(f"'{collection_name}' is a reserved system name, not a collection")
+    key = (user.cosmos_endpoint, user.database, collection_name)
+    if key in _container_cache:
+        return _container_cache[key]
+
+    container = get_database(user).get_container_client(collection_name)
     try:
         container.read()  # cheap data-plane metadata read; AAD RBAC allows this
     except exceptions.CosmosResourceNotFoundError:
-        mgmt = _get_mgmt_client()
-        mgmt.sql_resources.begin_create_update_sql_container(
-            os.environ["COSMOS_RESOURCE_GROUP"],
-            os.environ["COSMOS_ACCOUNT_NAME"],
-            os.environ.get("COSMOS_DATABASE_NAME", "personaldb-dev"),
+        get_mgmt_client(user).sql_resources.begin_create_update_sql_container(
+            user.cosmos_resource_group,
+            user.cosmos_account,
+            user.database,
             collection_name,
             SqlContainerCreateUpdateParameters(
                 resource=SqlContainerResource(
@@ -158,17 +216,18 @@ def get_or_create_collection_container(collection_name: str) -> ContainerProxy:
             ),
         ).result()
 
-    _container_cache[collection_name] = container
+    _container_cache[key] = container
     return container
 
 
-def delete_collection_container(collection_name: str) -> None:
+def delete_collection_container(user: UserContext, collection_name: str) -> None:
     """Structural delete -> ARM, same reason as creation (see get_or_create_collection_container)."""
-    mgmt = _get_mgmt_client()
-    mgmt.sql_resources.begin_delete_sql_container(
-        os.environ["COSMOS_RESOURCE_GROUP"],
-        os.environ["COSMOS_ACCOUNT_NAME"],
-        os.environ.get("COSMOS_DATABASE_NAME", "personaldb-dev"),
+    if is_protected_collection_name(collection_name):
+        raise ValueError(f"'{collection_name}' is a reserved system name and cannot be deleted")
+    get_mgmt_client(user).sql_resources.begin_delete_sql_container(
+        user.cosmos_resource_group,
+        user.cosmos_account,
+        user.database,
         collection_name,
     ).result()
-    _container_cache.pop(collection_name, None)
+    _container_cache.pop((user.cosmos_endpoint, user.database, collection_name), None)

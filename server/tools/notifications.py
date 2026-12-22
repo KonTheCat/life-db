@@ -1,6 +1,7 @@
 from fastmcp import FastMCP
 
 from services import notifications as notifications_service
+from services.users import current_user
 
 
 def register(mcp: FastMCP) -> None:
@@ -22,23 +23,25 @@ def register(mcp: FastMCP) -> None:
                   reminder to a document elsewhere in the database.
         """
         return notifications_service.create_notification(
+            current_user(),
             due_at, message, lead_minutes, item_ref, channel
         )
 
     @mcp.tool
     def cancel_notification(id: str) -> dict:
         """Cancel a pending notification. Fails if it's already sent/failed/cancelled."""
-        return notifications_service.cancel(id)
+        return notifications_service.cancel(current_user(), id)
 
     @mcp.tool
     def list_notifications(status: str | None = None) -> list[dict]:
-        """List notifications, optionally filtered by status (pending/sent/cancelled/failed)."""
-        return notifications_service.list_notifications(status)
+        """List notifications, optionally filtered by status (pending/sent/cancelled/failed/undeliverable)."""
+        return notifications_service.list_notifications(current_user(), status)
 
     @mcp.tool
     def send_now(id: str) -> dict:
         """Deliver a pending notification immediately, bypassing its due_at."""
-        doc = notifications_service.get_by_id(id)
+        user = current_user()
+        doc = notifications_service.get_by_id(user, id)
         if doc["status"] != "pending":
             raise ValueError(f"notification '{id}' is '{doc['status']}', not pending")
-        return notifications_service.dispatch_one(doc)
+        return notifications_service.dispatch_one(user, doc)

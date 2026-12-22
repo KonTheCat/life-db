@@ -8,6 +8,7 @@ import httpx
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 
 from services import cosmos as cosmos_service
+from services.users import UserContext
 
 logger = logging.getLogger("personal_db.embeddings")
 
@@ -49,12 +50,12 @@ def _index_key(collection: str, doc_id: str) -> str:
     return f"{collection}:{doc_id}"
 
 
-def _do_embed_and_index(collection: str, doc_id: str, snippet: str) -> None:
+def _do_embed_and_index(user: UserContext, collection: str, doc_id: str, snippet: str) -> None:
     last_error: Exception | None = None
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
             vector = get_embedding(snippet)
-            container = cosmos_service.get_search_index_container()
+            container = cosmos_service.get_search_index_container(user)
             container.upsert_item(
                 {
                     "id": _index_key(collection, doc_id),
@@ -75,8 +76,9 @@ def _do_embed_and_index(collection: str, doc_id: str, snippet: str) -> None:
     # scale, a loud log line (visible in Claude Desktop's MCP log per plan
     # §11) that names exactly what to re-run is enough of a dead-letter.
     logger.error(
-        "embedding failed after %d attempts for %s/%s -- rerun via reembed_collection('%s'): %s",
+        "embedding failed after %d attempts for user %s, %s/%s -- rerun via reembed_collection('%s'): %s",
         _MAX_RETRIES,
+        user.user_id,
         collection,
         doc_id,
         collection,
@@ -84,16 +86,16 @@ def _do_embed_and_index(collection: str, doc_id: str, snippet: str) -> None:
     )
 
 
-def schedule_embedding(collection: str, doc_id: str, snippet: str) -> None:
+def schedule_embedding(user: UserContext, collection: str, doc_id: str, snippet: str) -> None:
     """Fire-and-forget: queue the embed+index call on a background thread so
     the calling tool (upsert_document) returns immediately.
     """
-    _executor.submit(_do_embed_and_index, collection, doc_id, snippet)
+    _executor.submit(_do_embed_and_index, user, collection, doc_id, snippet)
 
 
-def schedule_deindex(collection: str, doc_id: str) -> None:
+def schedule_deindex(user: UserContext, collection: str, doc_id: str) -> None:
     def _do_delete() -> None:
-        container = cosmos_service.get_search_index_container()
+        container = cosmos_service.get_search_index_container(user)
         try:
             container.delete_item(item=_index_key(collection, doc_id), partition_key=collection)
         except Exception as e:  # noqa: BLE001

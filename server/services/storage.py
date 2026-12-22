@@ -2,9 +2,11 @@ import hashlib
 import os
 import re
 import threading
+import shlex
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from urllib.parse import quote
 
 from azure.core import MatchConditions
 from azure.cosmos import exceptions as cosmos_exceptions
@@ -12,8 +14,10 @@ from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobSasPermissions, ContentSettings, BlobServiceClient, generate_blob_sas
 
 from services import cosmos as cosmos_service
+from services.users import OWNER_ID, UserContext
 
-CONTAINER_NAME = "attachments"
+# Longest a download link may live, whatever the caller asks for.
+MAX_DOWNLOAD_MINUTES = 60
 
 
 @lru_cache(maxsize=1)
@@ -24,17 +28,34 @@ def _get_service_client() -> BlobServiceClient:
     return BlobServiceClient(os.environ["AZURE_STORAGE_ACCOUNT_URL"], credential=DefaultAzureCredential())
 
 
-_container_ready = False
+_ready_containers: set[str] = set()
 
 
-def _get_container_client():
-    global _container_ready
-    container = _get_service_client().get_container_client(CONTAINER_NAME)
-    if not _container_ready:
+def ensure_container(name: str) -> None:
+    """Create a blob container if missing. provision_user calls this; request paths only
+    do it for the owner's pre-existing container (see _get_container_client)."""
+    container = _get_service_client().get_container_client(name)
+    if not container.exists():
+        container.create_container()
+    _ready_containers.add(name)
+
+
+def _get_container_client(user: UserContext):
+    name = user.blob_container
+    container = _get_service_client().get_container_client(name)
+    if name not in _ready_containers:
         if not container.exists():
+            # Only the owner's legacy container may be created lazily (fresh local/Azurite
+            # setups); every other user's container comes from provision_user.
+            if user.user_id != OWNER_ID:
+                raise ValueError("storage for this account has not been provisioned")
             container.create_container()
-        _container_ready = True
+        _ready_containers.add(name)
     return container
+
+
+def _clamp_minutes(minutes: int) -> int:
+    return max(1, min(int(minutes), MAX_DOWNLOAD_MINUTES))
 
 
 # User-delegation keys are valid up to 7 days. We cache one for 12h and refresh
@@ -64,6 +85,7 @@ def _get_delegation_key(service_client: BlobServiceClient, needed_until: datetim
 
 
 def sas_url(
+    container_name: str,
     blob_name: str,
     permission: BlobSasPermissions,
     expiry_minutes: int,
@@ -75,7 +97,7 @@ def sas_url(
 
     kwargs: dict = {
         "account_name": service_client.account_name,
-        "container_name": CONTAINER_NAME,
+        "container_name": container_name,
         "blob_name": blob_name,
         "permission": permission,
         "expiry": expiry,
@@ -93,17 +115,32 @@ def sas_url(
         kwargs["user_delegation_key"] = _get_delegation_key(service_client, expiry)
 
     sas = generate_blob_sas(**kwargs)
-    return f"{service_client.url.rstrip('/')}/{CONTAINER_NAME}/{blob_name}?{sas}", expiry
+    # The signature covers the raw blob name; the URL path must be percent-encoded so a
+    # filename with a space or '#' still produces a URL that reaches the blob intact.
+    return f"{service_client.url.rstrip('/')}/{container_name}/{quote(blob_name, safe='/')}?{sas}", expiry
 
 
-def _get_doc(collection: str, doc_id: str) -> dict:
-    container = cosmos_service.get_or_create_collection_container(collection)
-    return container.read_item(item=doc_id, partition_key=doc_id)
+def _doc_container(user: UserContext, collection: str):
+    """The collection's container, after checking the collection really exists.
+
+    Rejects reserved names and unregistered names before anything is created,
+    exactly as the document tools do.
+    """
+    cosmos_service.get_schema_doc(user, collection)
+    return cosmos_service.get_or_create_collection_container(user, collection)
 
 
-def _mutate_doc(collection: str, doc_id: str, mutate, retries: int = 5) -> dict:
+def _get_doc(user: UserContext, collection: str, doc_id: str) -> dict:
+    container = _doc_container(user, collection)
+    try:
+        return container.read_item(item=doc_id, partition_key=doc_id)
+    except cosmos_exceptions.CosmosResourceNotFoundError:
+        raise ValueError(f"no document '{doc_id}' in collection '{collection}'")
+
+
+def _mutate_doc(user: UserContext, collection: str, doc_id: str, mutate, retries: int = 5) -> dict:
     """Read-modify-write a document with optimistic concurrency (etag), retrying on conflict."""
-    container = cosmos_service.get_or_create_collection_container(collection)
+    container = _doc_container(user, collection)
     for _ in range(retries):
         doc = container.read_item(item=doc_id, partition_key=doc_id)
         mutate(doc)
@@ -119,7 +156,7 @@ def _mutate_doc(collection: str, doc_id: str, mutate, retries: int = 5) -> dict:
     raise RuntimeError(f"could not update {collection}/{doc_id}: too many concurrent modifications")
 
 
-def record_attachment(collection: str, doc_id: str, metadata: dict) -> dict:
+def record_attachment(user: UserContext, collection: str, doc_id: str, metadata: dict) -> dict:
     """Append attachment metadata to a document; idempotent on attachment id."""
 
     def mutate(doc: dict) -> None:
@@ -127,7 +164,7 @@ def record_attachment(collection: str, doc_id: str, metadata: dict) -> dict:
         if not any(a["id"] == metadata["id"] for a in attachments):
             attachments.append(metadata)
 
-    _mutate_doc(collection, doc_id, mutate)
+    _mutate_doc(user, collection, doc_id, mutate)
     return metadata
 
 
@@ -145,33 +182,43 @@ def _validate_filename(filename: str) -> str:
     return name
 
 
-def create_upload(collection: str, doc_id: str, filename: str, content_type: str | None = None) -> dict:
+def create_upload(user: UserContext, collection: str, doc_id: str, filename: str, content_type: str | None = None) -> dict:
     """Issue a short-lived write-only SAS URL so the client can PUT a file straight to Blob Storage.
 
     The bytes never pass through this server; call finalize_upload afterwards
     to verify the blob and attach it to the document.
     """
     filename = _validate_filename(filename)
-    _get_doc(collection, doc_id)  # fail early if the document doesn't exist
+    _get_doc(user, collection, doc_id)  # fail early if the document doesn't exist
     attachment_id = str(uuid.uuid4())
     blob_name = f"{collection}/{doc_id}/{attachment_id}-{filename}"
-    url, expiry = sas_url(blob_name, BlobSasPermissions(create=True, write=True), UPLOAD_URL_MINUTES)
+    url, expiry = sas_url(user.blob_container, blob_name, BlobSasPermissions(create=True, write=True), UPLOAD_URL_MINUTES)
 
     headers = {"x-ms-blob-type": "BlockBlob"}
     if content_type:
         headers["Content-Type"] = content_type
-    header_args = " ".join(f'-H "{k}: {v}"' for k, v in headers.items())
+    header_args = " ".join(f"-H {shlex.quote(f'{k}: {v}')}" for k, v in headers.items())
+    # The real URL is already in the command: copy it as-is, never retype it. Only the
+    # local file path is left for the caller to fill in.
+    curl_command = f"curl -sS -X PUT {header_args} --data-binary @<local_file> {shlex.quote(url)}"
     return {
         "attachment_id": attachment_id,
         "url": url,
         "method": "PUT",
         "headers": headers,
         "expires_at": expiry.isoformat(),
-        "curl_example": f'curl -sS -X PUT {header_args} --data-binary @<local_file> "<url>"',
+        "curl_command": curl_command,
+        "note": (
+            "Use the URL exactly as returned: do not retype, shorten or add parameters to it. "
+            f"It expires in {UPLOAD_URL_MINUTES} minutes. A 201 response means success; a 403 "
+            "almost always means the URL was altered or has expired, so retry with the unmodified "
+            "URL, or call create_upload again for a fresh one."
+        ),
     }
 
 
 def finalize_upload(
+    user: UserContext,
     collection: str,
     doc_id: str,
     attachment_id: str,
@@ -180,11 +227,11 @@ def finalize_upload(
     ocr_text: str | None = None,
 ) -> dict:
     """Verify an uploaded blob and record it on the document (idempotent)."""
-    for existing in list_attachments(collection, doc_id):
+    for existing in list_attachments(user, collection, doc_id):
         if existing["id"] == attachment_id:
             return existing
 
-    container = _get_container_client()
+    container = _get_container_client(user)
     prefix = f"{collection}/{doc_id}/{attachment_id}-"
     blobs = list(container.list_blobs(name_starts_with=prefix))
     if not blobs:
@@ -216,24 +263,25 @@ def finalize_upload(
         metadata["tags"] = tags
     if ocr_text:
         metadata["ocr_text"] = ocr_text
-    return record_attachment(collection, doc_id, metadata)
+    return record_attachment(user, collection, doc_id, metadata)
 
 
 def upload_text_attachment(
-    collection: str, doc_id: str, filename: str, text: str, content_type: str = "text/plain"
+    user: UserContext, collection: str, doc_id: str, filename: str, text: str, content_type: str = "text/plain"
 ) -> dict:
     """Store small text directly (server-side write); for anything else use create_upload."""
     filename = _validate_filename(filename)
     content = text.encode("utf-8")
     if len(content) > MAX_TEXT_BYTES:
         raise ValueError(f"text is {len(content)} bytes; max {MAX_TEXT_BYTES} -- use create_upload for larger files")
-    _get_doc(collection, doc_id)
+    _get_doc(user, collection, doc_id)
     attachment_id = str(uuid.uuid4())
     blob_name = f"{collection}/{doc_id}/{attachment_id}-{filename}"
-    _get_container_client().upload_blob(
+    _get_container_client(user).upload_blob(
         blob_name, content, content_settings=ContentSettings(content_type=f"{content_type}; charset=utf-8")
     )
     return record_attachment(
+        user,
         collection,
         doc_id,
         {
@@ -247,9 +295,12 @@ def upload_text_attachment(
     )
 
 
-def get_download_urls(collection: str, doc_id: str, attachment_ids: list[str], expiry_minutes: int = 15) -> list[dict]:
+def get_download_urls(
+    user: UserContext, collection: str, doc_id: str, attachment_ids: list[str], expiry_minutes: int = 15
+) -> list[dict]:
     """Read-only SAS download URLs (one per attachment) that name the file on download."""
-    by_id = {a["id"]: a for a in list_attachments(collection, doc_id)}
+    expiry_minutes = _clamp_minutes(expiry_minutes)
+    by_id = {a["id"]: a for a in list_attachments(user, collection, doc_id)}
     missing = [i for i in attachment_ids if i not in by_id]
     if missing:
         raise ValueError(f"no attachment(s) {missing} on {collection}/{doc_id}")
@@ -258,6 +309,7 @@ def get_download_urls(collection: str, doc_id: str, attachment_ids: list[str], e
         a = by_id[attachment_id]
         safe_name = a["filename"].replace('"', "")
         url, expiry = sas_url(
+            user.blob_container,
             a["blob_name"],
             BlobSasPermissions(read=True),
             expiry_minutes,
@@ -276,29 +328,33 @@ def get_download_urls(collection: str, doc_id: str, attachment_ids: list[str], e
     return results
 
 
-def list_attachments(collection: str, doc_id: str) -> list[dict]:
-    return _get_doc(collection, doc_id).get("attachments", [])
+def list_attachments(user: UserContext, collection: str, doc_id: str) -> list[dict]:
+    return _get_doc(user, collection, doc_id).get("attachments", [])
 
 
-def _find_attachment(collection: str, doc_id: str, attachment_id: str) -> dict:
-    for a in list_attachments(collection, doc_id):
+def _find_attachment(user: UserContext, collection: str, doc_id: str, attachment_id: str) -> dict:
+    for a in list_attachments(user, collection, doc_id):
         if a["id"] == attachment_id:
             return a
     raise ValueError(f"no attachment '{attachment_id}' on {collection}/{doc_id}")
 
 
-def get_attachment_link(collection: str, doc_id: str, attachment_id: str, expiry_minutes: int = 15) -> str:
-    attachment = _find_attachment(collection, doc_id, attachment_id)
-    url, _ = sas_url(attachment["blob_name"], BlobSasPermissions(read=True), expiry_minutes)
+def get_attachment_link(
+    user: UserContext, collection: str, doc_id: str, attachment_id: str, expiry_minutes: int = 15
+) -> str:
+    attachment = _find_attachment(user, collection, doc_id, attachment_id)
+    url, _ = sas_url(
+        user.blob_container, attachment["blob_name"], BlobSasPermissions(read=True), _clamp_minutes(expiry_minutes)
+    )
     return url
 
 
-def delete_attachment(collection: str, doc_id: str, attachment_id: str) -> dict:
-    attachment = _find_attachment(collection, doc_id, attachment_id)
-    _get_container_client().delete_blob(attachment["blob_name"])
+def delete_attachment(user: UserContext, collection: str, doc_id: str, attachment_id: str) -> dict:
+    attachment = _find_attachment(user, collection, doc_id, attachment_id)
+    _get_container_client(user).delete_blob(attachment["blob_name"])
 
     def mutate(doc: dict) -> None:
         doc["attachments"] = [a for a in doc.get("attachments", []) if a["id"] != attachment_id]
 
-    _mutate_doc(collection, doc_id, mutate)
+    _mutate_doc(user, collection, doc_id, mutate)
     return {"deleted": attachment_id}

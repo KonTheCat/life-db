@@ -1,8 +1,8 @@
-from azure.cosmos import exceptions
 from fastmcp import FastMCP
 
 from services import cosmos as cosmos_service
 from services import embeddings as embeddings_service
+from services.users import current_user
 
 
 def register(mcp: FastMCP) -> None:
@@ -14,8 +14,11 @@ def register(mcp: FastMCP) -> None:
         Follow up with get_document(collection, id) for the full record.
         collection: optionally restrict the search to one collection.
         """
+        user = current_user()
+        if collection is not None:
+            cosmos_service.get_schema_doc(user, collection)
         vector = embeddings_service.get_embedding(query)
-        container = cosmos_service.get_search_index_container()
+        container = cosmos_service.get_search_index_container(user)
 
         select = "SELECT TOP @limit c.collection, c.docId AS id, c.snippet, VectorDistance(c.vector, @vector) AS score FROM c"
         params = [{"name": "@limit", "value": limit}, {"name": "@vector", "value": vector}]
@@ -37,14 +40,9 @@ def register(mcp: FastMCP) -> None:
         embedding failures logged during normal writes (see the server log
         for "embedding failed" entries naming the affected collection).
         """
-        try:
-            schema = cosmos_service.get_schemas_container().read_item(
-                item=collection, partition_key=collection
-            )
-        except exceptions.CosmosResourceNotFoundError:
-            raise ValueError(f"no schema for collection '{collection}'")
-
-        doc_container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        schema = cosmos_service.get_schema_doc(user, collection)
+        doc_container = cosmos_service.get_or_create_collection_container(user, collection)
         scheduled = 0
         skipped = 0
         for doc in doc_container.query_items(
@@ -52,7 +50,7 @@ def register(mcp: FastMCP) -> None:
         ):
             snippet = embeddings_service.build_snippet(schema, doc)
             if snippet:
-                embeddings_service.schedule_embedding(collection, doc["id"], snippet)
+                embeddings_service.schedule_embedding(user, collection, doc["id"], snippet)
                 scheduled += 1
             else:
                 skipped += 1

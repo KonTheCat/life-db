@@ -17,7 +17,7 @@ from services import servicebus as servicebus_service  # noqa: E402
 
 def main() -> None:
     result = servicebus_service.receive_and_handle(
-        lambda body: notifications_service.handle_wakeup(body["notification_id"])
+        lambda body: notifications_service.handle_wakeup(body.get("user_id"), body["notification_id"])
     )
     if result is None:
         print("no message available (lost the race to another execution) -- exiting cleanly")

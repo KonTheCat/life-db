@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 from services import cosmos as cosmos_service
 from services import servicebus as servicebus_service
 from services import telegram as telegram_service
+from services import users as users_service
+from services.users import UserContext
 
 MAX_DELIVERY_ATTEMPTS = 5
 RETRY_BACKOFF_MINUTES = 2
@@ -14,6 +16,7 @@ def _now_iso() -> str:
 
 
 def create_notification(
+    user: UserContext,
     due_at: str,
     message: str,
     lead_minutes: int = 0,
@@ -22,6 +25,8 @@ def create_notification(
 ) -> dict:
     if channel != "telegram":
         raise ValueError("only the 'telegram' channel is supported right now")
+    require_timezone(user)
+    require_telegram(user)
     doc = {
         "id": str(uuid.uuid4()),
         "item_ref": item_ref,
@@ -34,10 +39,10 @@ def create_notification(
         "sb_sequence_number": None,
         "created_at": _now_iso(),
     }
-    container = cosmos_service.get_notifications_container()
+    container = cosmos_service.get_notifications_container(user)
     container.create_item(doc)
     try:
-        doc["sb_sequence_number"] = servicebus_service.schedule_wakeup(doc["id"], due_at)
+        doc["sb_sequence_number"] = servicebus_service.schedule_wakeup(user.user_id, doc["id"], due_at)
     except Exception:
         # Nothing will ever wake this notification up -- don't leave an
         # orphaned record behind.
@@ -47,8 +52,8 @@ def create_notification(
     return doc
 
 
-def get_by_id(id: str) -> dict:
-    container = cosmos_service.get_notifications_container()
+def get_by_id(user: UserContext, id: str) -> dict:
+    container = cosmos_service.get_notifications_container(user)
     results = list(
         container.query_items(
             query="SELECT * FROM c WHERE c.id = @id",
@@ -61,11 +66,11 @@ def get_by_id(id: str) -> dict:
     return results[0]
 
 
-def _move_to_status(doc: dict, new_status: str, **extra) -> dict:
+def _move_to_status(user: UserContext, doc: dict, new_status: str, **extra) -> dict:
     """`status` is the container's partition key, so changing it means
     delete-then-recreate rather than an in-place replace.
     """
-    container = cosmos_service.get_notifications_container()
+    container = cosmos_service.get_notifications_container(user)
     container.delete_item(item=doc["id"], partition_key=doc["status"])
     doc = dict(doc)
     doc["status"] = new_status
@@ -74,22 +79,22 @@ def _move_to_status(doc: dict, new_status: str, **extra) -> dict:
     return doc
 
 
-def cancel(id: str) -> dict:
-    doc = get_by_id(id)
+def cancel(user: UserContext, id: str) -> dict:
+    doc = get_by_id(user, id)
     if doc["status"] != "pending":
         raise ValueError(f"notification '{id}' is '{doc['status']}', not pending")
     servicebus_service.cancel_wakeup(doc.get("sb_sequence_number"))
-    return _move_to_status(doc, "cancelled", cancelled_at=_now_iso())
+    return _move_to_status(user, doc, "cancelled", cancelled_at=_now_iso())
 
 
-def list_notifications(status: str | None = None) -> list[dict]:
-    container = cosmos_service.get_notifications_container()
+def list_notifications(user: UserContext, status: str | None = None) -> list[dict]:
+    container = cosmos_service.get_notifications_container(user)
     if status is not None:
         return list(container.query_items(query="SELECT * FROM c", partition_key=status))
     return list(container.query_items(query="SELECT * FROM c", enable_cross_partition_query=True))
 
 
-def dispatch_one(doc: dict) -> dict:
+def dispatch_one(user: UserContext, doc: dict) -> dict:
     """Attempt delivery once.
 
     Success moves the notification to 'sent'. Failure increments its attempt
@@ -99,34 +104,70 @@ def dispatch_one(doc: dict) -> dict:
     one bad delivery never loops forever, but it also isn't given up on
     after a single transient error.
     """
+    if not user.telegram_chat_id:
+        # Never fail silently: keep the record, visible in list_notifications.
+        return _move_to_status(
+            user,
+            doc,
+            "undeliverable",
+            last_error="no Telegram chat is linked for this user",
+            failed_at=_now_iso(),
+        )
     try:
-        telegram_service.send_message(doc["message"])
+        telegram_service.send_message(user.telegram_chat_id, doc["message"])
     except Exception as e:  # noqa: BLE001 - any delivery failure is retryable the same way
         attempts = doc.get("attempts", 0) + 1
         if attempts >= MAX_DELIVERY_ATTEMPTS:
             return _move_to_status(
-                doc, "failed", attempts=attempts, last_error=str(e), failed_at=_now_iso()
+                user, doc, "failed", attempts=attempts, last_error=str(e), failed_at=_now_iso()
             )
-        container = cosmos_service.get_notifications_container()
+        container = cosmos_service.get_notifications_container(user)
         doc = dict(doc)
         doc["attempts"] = attempts
         doc["last_error"] = str(e)
         retry_at = (datetime.now(timezone.utc) + timedelta(minutes=RETRY_BACKOFF_MINUTES)).isoformat()
-        doc["sb_sequence_number"] = servicebus_service.schedule_wakeup(doc["id"], retry_at)
+        doc["sb_sequence_number"] = servicebus_service.schedule_wakeup(user.user_id, doc["id"], retry_at)
         container.replace_item(item=doc["id"], body=doc)  # still 'pending' -> same partition
         return doc
-    return _move_to_status(doc, "sent", sent_at=_now_iso())
+    return _move_to_status(user, doc, "sent", sent_at=_now_iso())
 
 
-def handle_wakeup(notification_id: str) -> dict:
+def handle_wakeup(user_id: str | None, notification_id: str) -> dict:
     """Entry point for the dispatcher job: called once per Service Bus
     message. If the notification isn't 'pending' anymore (already
     sent/cancelled/failed, or handled by an earlier retry of this same
     message), this is a no-op -- the message and the Cosmos record aren't
     updated transactionally, so a stale message doing nothing is expected,
     not an error.
+
+    Messages queued before multi-user support carry no user_id; they belong
+    to the owner.
     """
-    doc = get_by_id(notification_id)
+    try:
+        user = users_service.load_user(user_id or users_service.OWNER_ID)
+    except users_service.UserError as e:
+        # Disabled or deleted user: retrying cannot help, so drop the message.
+        return {"id": notification_id, "status": "unknown", "action": f"skipped ({e})"}
+    doc = get_by_id(user, notification_id)
     if doc["status"] != "pending":
         return {"id": notification_id, "status": doc["status"], "action": "skipped"}
-    return dispatch_one(doc)
+    return dispatch_one(user, doc)
+
+
+def require_timezone(user: UserContext) -> str:
+    if not user.timezone:
+        raise ValueError(
+            "this user's timezone is not set. Take the user's IANA timezone (e.g. 'America/New_York') "
+            "from your own context -- the Claude apps supply it -- and call update_profile(timezone=...). "
+            "Ask the user only if you have no timezone."
+        )
+    return user.timezone
+
+
+def require_telegram(user: UserContext) -> str:
+    if not user.telegram_chat_id:
+        raise ValueError(
+            "Telegram is not linked for this user, so reminders cannot be delivered. Call link_telegram "
+            "and give the user the returned link to open in Telegram; then try again."
+        )
+    return user.telegram_chat_id

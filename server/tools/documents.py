@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from services import cosmos as cosmos_service
 from services import embeddings as embeddings_service
 from services.cosmos import validate_against_schema
+from services.users import current_user
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _OPERATORS = {"eq", "gt", "lt", "in", "contains"}
@@ -17,15 +18,6 @@ _OPERATORS = {"eq", "gt", "lt", "in", "contains"}
 def _validate_identifier(name: str) -> None:
     if not _IDENTIFIER.match(name):
         raise ValueError(f"invalid field name '{name}'")
-
-
-def _get_schema_doc(collection: str) -> dict:
-    try:
-        return cosmos_service.get_schemas_container().read_item(
-            item=collection, partition_key=collection
-        )
-    except exceptions.CosmosResourceNotFoundError:
-        raise ValueError(f"no schema for collection '{collection}' -- call create_collection first")
 
 
 def _build_select_clause(fields: list[str] | None) -> str:
@@ -72,8 +64,9 @@ def register(mcp: FastMCP) -> None:
         If the collection's schema has `instructions` set, they're returned
         here as `_instructions` (not persisted).
         """
-        schema = _get_schema_doc(collection)  # also guards against silently creating a container for a typo'd name
-        container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        schema = cosmos_service.get_schema_doc(user, collection)  # also guards against silently creating a container for a typo'd name
+        container = cosmos_service.get_or_create_collection_container(user, collection)
         try:
             doc = container.read_item(item=id, partition_key=id)
         except exceptions.CosmosResourceNotFoundError:
@@ -105,8 +98,9 @@ def register(mcp: FastMCP) -> None:
                  (e.g. most recent).
         sort_dir: "asc" or "desc" (default "desc"), only used with sort_by.
         """
-        _get_schema_doc(collection)  # also guards against silently creating a container for a typo'd name
-        container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        cosmos_service.get_schema_doc(user, collection)  # also guards against silently creating a container for a typo'd name
+        container = cosmos_service.get_or_create_collection_container(user, collection)
         select_clause = _build_select_clause(fields)
         where_clause, params = _build_where_clause(filters)
         query = f"{select_clause} FROM c"
@@ -135,8 +129,9 @@ def register(mcp: FastMCP) -> None:
         they're returned here as `_instructions` (not persisted) -- read them
         for formatting guidance or follow-up steps.
         """
-        schema = _get_schema_doc(collection)
-        container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        schema = cosmos_service.get_schema_doc(user, collection)
+        container = cosmos_service.get_or_create_collection_container(user, collection)
 
         existing: dict[str, Any] | None = None
         if id is not None:
@@ -162,7 +157,7 @@ def register(mcp: FastMCP) -> None:
 
         snippet = embeddings_service.build_snippet(schema, doc)
         if snippet:
-            embeddings_service.schedule_embedding(collection, id, snippet)
+            embeddings_service.schedule_embedding(user, collection, id, snippet)
 
         if schema.get("instructions"):
             doc = dict(doc)
@@ -172,12 +167,13 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool
     def delete_document(collection: str, id: str) -> dict:
         """Delete a document by id."""
-        schema = _get_schema_doc(collection)
-        container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        schema = cosmos_service.get_schema_doc(user, collection)
+        container = cosmos_service.get_or_create_collection_container(user, collection)
         try:
             container.delete_item(item=id, partition_key=id)
         except exceptions.CosmosResourceNotFoundError:
             raise ValueError(f"no document '{id}' in collection '{collection}'")
         if schema.get("embed_fields"):
-            embeddings_service.schedule_deindex(collection, id)
+            embeddings_service.schedule_deindex(user, collection, id)
         return {"deleted": id}

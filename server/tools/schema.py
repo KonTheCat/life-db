@@ -5,6 +5,7 @@ from fastmcp import FastMCP
 
 from services import cosmos as cosmos_service
 from services.cosmos import validate_against_schema
+from services.users import current_user
 
 ALLOWED_FIELD_TYPES = {"string", "number", "boolean", "array", "object"}
 
@@ -21,27 +22,19 @@ def _validate_field_defs(fields: dict) -> None:
             )
 
 
-def _get_schema_doc(collection: str) -> dict:
-    try:
-        return cosmos_service.get_schemas_container().read_item(
-            item=collection, partition_key=collection
-        )
-    except exceptions.CosmosResourceNotFoundError:
-        raise ValueError(f"no schema for collection '{collection}' -- call create_collection first")
-
-
 def register(mcp: FastMCP) -> None:
     @mcp.tool
     def list_collections() -> list[dict]:
         """List all user-defined collections with their current schema version."""
-        container = cosmos_service.get_schemas_container()
+        user = current_user()
+        container = cosmos_service.get_schemas_container(user)
         items = container.read_all_items()
         return [{"collection": i["collectionName"], "version": i["version"]} for i in items]
 
     @mcp.tool
     def get_schema(collection: str) -> dict:
         """Get the current schema (field definitions + version) for a collection."""
-        return _get_schema_doc(collection)
+        return cosmos_service.get_schema_doc(current_user(), collection)
 
     @mcp.tool
     def create_collection(
@@ -66,7 +59,8 @@ def register(mcp: FastMCP) -> None:
                 "with '_', are off-limits for user collections)"
             )
         _validate_field_defs(fields)
-        container = cosmos_service.get_schemas_container()
+        user = current_user()
+        container = cosmos_service.get_schemas_container(user)
         try:
             container.read_item(item=collection, partition_key=collection)
             raise ValueError(f"collection '{collection}' already exists")
@@ -84,8 +78,9 @@ def register(mcp: FastMCP) -> None:
             "created_at": now,
             "updated_at": now,
         }
+        cosmos_service.ensure_capacity(user)
         container.create_item(doc)
-        cosmos_service.get_or_create_collection_container(collection)
+        cosmos_service.get_or_create_collection_container(user, collection)
         return doc
 
     @mcp.tool
@@ -102,9 +97,10 @@ def register(mcp: FastMCP) -> None:
                 f"this permanently deletes collection '{collection}' and all its documents -- "
                 "call again with confirm=True to proceed"
             )
-        _get_schema_doc(collection)  # raises if it doesn't exist
-        cosmos_service.delete_collection_container(collection)
-        cosmos_service.get_schemas_container().delete_item(item=collection, partition_key=collection)
+        user = current_user()
+        cosmos_service.get_schema_doc(user, collection)  # raises if it doesn't exist
+        cosmos_service.delete_collection_container(user, collection)
+        cosmos_service.get_schemas_container(user).delete_item(item=collection, partition_key=collection)
         return {"deleted_collection": collection}
 
     @mcp.tool
@@ -117,13 +113,14 @@ def register(mcp: FastMCP) -> None:
         Run migrate_schema afterward to bring them in line.
         """
         _validate_field_defs(fields)
-        doc = _get_schema_doc(collection)
+        user = current_user()
+        doc = cosmos_service.get_schema_doc(user, collection)
         doc["fields"] = fields
         if embed_fields is not None:
             doc["embed_fields"] = embed_fields
         doc["version"] += 1
         doc["updated_at"] = _now()
-        cosmos_service.get_schemas_container().replace_item(item=doc, body=doc)
+        cosmos_service.get_schemas_container(user).replace_item(item=doc, body=doc)
         return doc
 
     @mcp.tool
@@ -135,10 +132,11 @@ def register(mcp: FastMCP) -> None:
         validation, only how the calling agent should format entries or handle
         follow-up steps after a write.
         """
-        doc = _get_schema_doc(collection)
+        user = current_user()
+        doc = cosmos_service.get_schema_doc(user, collection)
         doc["instructions"] = instructions
         doc["updated_at"] = _now()
-        cosmos_service.get_schemas_container().replace_item(item=doc, body=doc)
+        cosmos_service.get_schemas_container(user).replace_item(item=doc, body=doc)
         return doc
 
     @mcp.tool
@@ -164,8 +162,9 @@ def register(mcp: FastMCP) -> None:
         if mode not in ("preview", "apply"):
             raise ValueError("mode must be 'preview' or 'apply'")
 
-        schema = _get_schema_doc(collection)
-        container = cosmos_service.get_or_create_collection_container(collection)
+        user = current_user()
+        schema = cosmos_service.get_schema_doc(user, collection)
+        container = cosmos_service.get_or_create_collection_container(user, collection)
         defaults = defaults or {}
         drop_fields = drop_fields or []
 
