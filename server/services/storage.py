@@ -9,6 +9,7 @@ from functools import lru_cache
 from urllib.parse import quote
 
 from azure.core import MatchConditions
+from azure.core.exceptions import ResourceNotFoundError
 from azure.cosmos import exceptions as cosmos_exceptions
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobSasPermissions, ContentSettings, BlobServiceClient, generate_blob_sas
@@ -351,7 +352,12 @@ def get_attachment_link(
 
 def delete_attachment(user: UserContext, collection: str, doc_id: str, attachment_id: str) -> dict:
     attachment = _find_attachment(user, collection, doc_id, attachment_id)
-    _get_container_client(user).delete_blob(attachment["blob_name"])
+    try:
+        _get_container_client(user).delete_blob(attachment["blob_name"])
+    except ResourceNotFoundError:
+        # The file is already gone; still drop the metadata, or the document could never
+        # be deleted (delete_document refuses while it has attachments).
+        pass
 
     def mutate(doc: dict) -> None:
         doc["attachments"] = [a for a in doc.get("attachments", []) if a["id"] != attachment_id]

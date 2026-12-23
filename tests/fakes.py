@@ -2,6 +2,7 @@
 
 import copy
 import re
+import uuid
 from types import SimpleNamespace
 
 from azure.cosmos import exceptions
@@ -49,24 +50,27 @@ class FakeContainer:
         except KeyError:
             raise _not_found()
 
-    def create_item(self, body):
-        self.items[body["id"]] = copy.deepcopy(body)
-        return body
-
-    def upsert_item(self, body):
-        self.items[body["id"]] = copy.deepcopy(body)
-        return body
-
-    def replace_item(self, item, body, **kwargs):
-        doc_id = item if isinstance(item, str) else item["id"]
+    def _store(self, doc_id, body):
+        body["_etag"] = uuid.uuid4().hex  # every write is a new version, as in Cosmos
         self.items[doc_id] = copy.deepcopy(body)
         return body
 
-    def delete_item(self, item, partition_key):
-        try:
-            del self.items[item]
-        except KeyError:
+    def create_item(self, body):
+        return self._store(body["id"], body)
+
+    def upsert_item(self, body):
+        return self._store(body["id"], body)
+
+    def replace_item(self, item, body, **kwargs):
+        doc_id = item if isinstance(item, str) else item["id"]
+        return self._store(doc_id, body)
+
+    def delete_item(self, item, partition_key, etag=None, match_condition=None, **kwargs):
+        if item not in self.items:
             raise _not_found()
+        if etag is not None and self.items[item].get("_etag") != etag:
+            raise exceptions.CosmosAccessConditionFailedError(message="etag mismatch")
+        del self.items[item]
 
     def read_all_items(self):
         return [copy.deepcopy(d) for d in self.items.values()]
@@ -75,6 +79,14 @@ class FakeContainer:
         params = {p["name"]: p["value"] for p in (parameters or [])}
         q = re.sub(r"\s+OFFSET \d+ LIMIT \d+", "", query).strip()
         docs = list(self.items.values())
+        if "ARRAY_LENGTH(c.attachments) > 0" in q:
+            docs = [d for d in docs if d.get("attachments")]
+            if q.startswith("SELECT VALUE COUNT(1)"):
+                return [len(docs)]
+            top = re.match(r"SELECT TOP (\d+) VALUE c\.id", q)
+            if top:
+                return [d["id"] for d in docs[: int(top.group(1))]]
+            raise NotImplementedError(query)
         m = re.search(r"WHERE (.*)$", q)
         if m:
             for clause in m.group(1).split(" AND "):

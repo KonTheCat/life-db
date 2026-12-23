@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from azure.core import MatchConditions
 from azure.cosmos import exceptions
 from fastmcp import FastMCP
 
@@ -54,6 +55,27 @@ def _build_where_clause(filters: dict[str, dict] | None) -> tuple[str, list[dict
         elif op == "contains":
             clauses.append(f"CONTAINS(c.{field}, {param_name})")
     return " AND ".join(clauses), params
+
+
+_MAX_LISTED_ATTACHMENTS = 20
+
+
+def _attachments_block_message(collection: str, doc_id: str, attachments: list[dict]) -> str:
+    """The delete_document refusal: names every attachment and the call that removes it."""
+    shown = [
+        f"{a.get('id')} ({a.get('filename', '?')}, {a['size']} bytes)" if a.get("size") is not None
+        else f"{a.get('id')} ({a.get('filename', '?')})"
+        for a in attachments[:_MAX_LISTED_ATTACHMENTS]
+    ]
+    more = len(attachments) - len(shown)
+    if more > 0:
+        shown.append(f"... and {more} more (list_attachments shows all)")
+    return (
+        f"document '{doc_id}' in '{collection}' has {len(attachments)} attachment(s) and cannot be "
+        "deleted until they are removed: " + "; ".join(shown) + ". Call delete_attachment("
+        f"collection='{collection}', doc_id='{doc_id}', attachment_id=<id>) for each, then call "
+        "delete_document again."
+    )
 
 
 def register(mcp: FastMCP) -> None:
@@ -166,14 +188,39 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool
     def delete_document(collection: str, id: str) -> dict:
-        """Delete a document by id."""
+        """Delete a document by id.
+
+        Refuses if the document still has attachments: the error lists them, and
+        each must first be removed with delete_attachment (otherwise their files
+        would be orphaned in storage with no way left to find them). Then call
+        this again.
+        """
         user = current_user()
         schema = cosmos_service.get_schema_doc(user, collection)
         container = cosmos_service.get_or_create_collection_container(user, collection)
         try:
-            container.delete_item(item=id, partition_key=id)
+            doc = container.read_item(item=id, partition_key=id)
         except exceptions.CosmosResourceNotFoundError:
             raise ValueError(f"no document '{id}' in collection '{collection}'")
+        attachments = doc.get("attachments") or []
+        if attachments:
+            raise ValueError(_attachments_block_message(collection, id, attachments))
+        try:
+            # Conditional on the version we just checked, so an upload finalized in the
+            # meantime fails the delete instead of leaving its file orphaned.
+            container.delete_item(
+                item=id,
+                partition_key=id,
+                etag=doc["_etag"],
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except exceptions.CosmosResourceNotFoundError:
+            raise ValueError(f"no document '{id}' in collection '{collection}'")
+        except exceptions.CosmosAccessConditionFailedError:
+            raise ValueError(
+                f"document '{id}' was modified while deleting (an attachment may have just been "
+                "added) -- call delete_document again to re-check its attachments"
+            )
         if schema.get("embed_fields"):
             embeddings_service.schedule_deindex(user, collection, id)
         return {"deleted": id}

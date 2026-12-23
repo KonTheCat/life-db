@@ -205,6 +205,137 @@ def test_documents_and_collections_are_isolated(tools):
     assert "only_a" in [c["collection"] for c in tools.as_("user_a")("list_collections")]
 
 
+def _doc_with_attachments(tools, monkeypatch, blobs_present=True):
+    """User a's `tasks` doc carrying two attachments; blob deletion is stubbed (and recorded)."""
+    from azure.core.exceptions import ResourceNotFoundError
+
+    a = add_user("a")
+    tools.as_("user_a")("create_collection", collection="tasks", fields={"title": {"type": "string", "required": True}})
+    doc = tools.as_("user_a")("upsert_document", collection="tasks", data={"title": "t"})
+    for n in ("one", "two"):
+        storage.record_attachment(
+            a, "tasks", doc["id"],
+            {"id": n, "filename": f"{n}.txt", "size": 5, "blob_name": f"tasks/{doc['id']}/{n}-{n}.txt"},
+        )
+    deleted = []
+
+    def delete_blob(name):
+        if not blobs_present:
+            raise ResourceNotFoundError("gone")
+        deleted.append(name)
+
+    monkeypatch.setattr(storage, "_get_container_client", lambda user: SimpleNamespace(delete_blob=delete_blob))
+    return doc["id"], deleted
+
+
+def test_delete_document_refuses_while_attachments_remain_and_says_how_to_proceed(tools, monkeypatch):
+    doc_id, deleted = _doc_with_attachments(tools, monkeypatch)
+    with pytest.raises(ValueError) as e:
+        tools.as_("user_a")("delete_document", collection="tasks", id=doc_id)
+    msg = str(e.value)
+    assert "2 attachment(s)" in msg and "one (one.txt, 5 bytes)" in msg and "two (two.txt, 5 bytes)" in msg
+    assert "delete_attachment" in msg and f"doc_id='{doc_id}'" in msg and "delete_document again" in msg
+    assert deleted == []
+    tools.as_("user_a")("get_document", collection="tasks", id=doc_id)  # still there
+
+    tools.as_("user_a")("delete_attachment", collection="tasks", doc_id=doc_id, attachment_id="one")
+    with pytest.raises(ValueError, match="1 attachment"):
+        tools.as_("user_a")("delete_document", collection="tasks", id=doc_id)
+    tools.as_("user_a")("delete_attachment", collection="tasks", doc_id=doc_id, attachment_id="two")
+    assert tools.as_("user_a")("delete_document", collection="tasks", id=doc_id) == {"deleted": doc_id}
+    assert len(deleted) == 2
+    with pytest.raises(ValueError, match="no document"):
+        tools.as_("user_a")("get_document", collection="tasks", id=doc_id)
+
+
+def test_delete_collection_refuses_with_a_bounded_message_while_attachments_remain(tools, monkeypatch):
+    a = add_user("a")
+    tools.as_("user_a")("create_collection", collection="tasks", fields={"title": {"type": "string", "required": True}})
+    ids = []
+    for i in range(12):
+        d = tools.as_("user_a")("upsert_document", collection="tasks", data={"title": f"t{i}"})
+        ids.append(d["id"])
+        for n in range(3):
+            storage.record_attachment(
+                a, "tasks", d["id"],
+                {"id": f"att{n}", "filename": f"long-name-{i}-{n}.txt", "size": 5, "blob_name": f"tasks/{d['id']}/att{n}"},
+            )
+    tools.as_("user_a")("upsert_document", collection="tasks", data={"title": "plain"})
+    dropped = []
+    monkeypatch.setattr(cosmos, "delete_collection_container", lambda user, c: dropped.append(c))
+
+    with pytest.raises(ValueError) as e:
+        tools.as_("user_a")("delete_collection", collection="tasks", confirm=True)
+    msg = str(e.value)
+    assert "12 document(s) with attachments" in msg and "delete_attachment" in msg and "delete_collection again" in msg
+    assert msg.count("'") < 40 and "long-name" not in msg and "att0" not in msg  # ids sampled, no attachment records
+    assert sum(1 for i in ids if f"'{i}'" in msg) == 5 and msg.count(", ...") == 1
+    assert dropped == []  # refused before anything was removed, and before the confirm gate
+    with pytest.raises(ValueError, match="with attachments"):
+        tools.as_("user_a")("delete_collection", collection="tasks")
+
+
+def test_delete_collection_proceeds_once_attachments_are_gone(tools, monkeypatch):
+    doc_id, deleted = _doc_with_attachments(tools, monkeypatch)
+    dropped = []
+    monkeypatch.setattr(cosmos, "delete_collection_container", lambda user, c: dropped.append(c))
+    with pytest.raises(ValueError, match="1 document"):
+        tools.as_("user_a")("delete_collection", collection="tasks", confirm=True)
+    for n in ("one", "two"):
+        tools.as_("user_a")("delete_attachment", collection="tasks", doc_id=doc_id, attachment_id=n)
+    with pytest.raises(ValueError, match="confirm=True"):
+        tools.as_("user_a")("delete_collection", collection="tasks")
+    assert tools.as_("user_a")("delete_collection", collection="tasks", confirm=True) == {"deleted_collection": "tasks"}
+    assert dropped == ["tasks"]
+
+
+def test_delete_document_without_attachments_still_works(tools):
+    add_user("a")
+    tools.as_("user_a")("create_collection", collection="tasks", fields={"title": {"type": "string", "required": True}})
+    doc = tools.as_("user_a")("upsert_document", collection="tasks", data={"title": "t"})
+    assert tools.as_("user_a")("delete_document", collection="tasks", id=doc["id"]) == {"deleted": doc["id"]}
+
+
+def test_delete_attachment_unblocks_the_document_even_if_the_blob_is_already_gone(tools, monkeypatch):
+    doc_id, _ = _doc_with_attachments(tools, monkeypatch, blobs_present=False)
+    for n in ("one", "two"):
+        tools.as_("user_a")("delete_attachment", collection="tasks", doc_id=doc_id, attachment_id=n)
+    assert tools.as_("user_a")("delete_document", collection="tasks", id=doc_id) == {"deleted": doc_id}
+
+
+def test_delete_document_loses_the_race_against_a_concurrent_attachment(tools, monkeypatch):
+    """An upload finalized between the attachment check and the delete must not be orphaned."""
+    from tools import documents
+
+    add_user("a")
+    tools.as_("user_a")("create_collection", collection="tasks", fields={"title": {"type": "string", "required": True}})
+    doc = tools.as_("user_a")("upsert_document", collection="tasks", data={"title": "t"})
+    real = cosmos.get_or_create_collection_container
+    raced = []
+
+    class Racing:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def read_item(self, item, partition_key):
+            result = self.inner.read_item(item, partition_key)
+            if not raced:  # a concurrent finalize_upload lands right after our first read
+                raced.append(1)
+                storage.record_attachment(users.load_user("a"), "tasks", item, {"id": "late", "filename": "late.txt"})
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    monkeypatch.setattr(documents.cosmos_service, "get_or_create_collection_container",
+                        lambda u, c: Racing(real(u, c)))
+    with pytest.raises(ValueError, match="modified while deleting"):
+        tools.as_("user_a")("delete_document", collection="tasks", id=doc["id"])
+    # the retry sees the new attachment and refuses cleanly
+    with pytest.raises(ValueError, match="1 attachment"):
+        tools.as_("user_a")("delete_document", collection="tasks", id=doc["id"])
+
+
 def test_search_and_notification_containers_are_per_user():
     a, b = add_user("a"), add_user("b")
     assert cosmos.get_search_index_container(a).key != cosmos.get_search_index_container(b).key

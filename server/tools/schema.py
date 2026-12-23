@@ -22,6 +22,31 @@ def _validate_field_defs(fields: dict) -> None:
             )
 
 
+_SAMPLE_DOC_IDS = 5
+
+
+def _attachments_block_message(container, collection: str) -> str | None:
+    """Refusal text if any document in the collection still has attachments, else None.
+
+    Bounded on purpose: a count plus a few sample ids, never the attachment records.
+    """
+    where = "WHERE ARRAY_LENGTH(c.attachments) > 0"
+    count = next(iter(container.query_items(
+        query=f"SELECT VALUE COUNT(1) FROM c {where}", enable_cross_partition_query=True)), 0)
+    if not count:
+        return None
+    sample = list(container.query_items(
+        query=f"SELECT TOP {_SAMPLE_DOC_IDS} VALUE c.id FROM c {where}", enable_cross_partition_query=True))
+    return (
+        f"collection '{collection}' has {count} document(s) with attachments, and deleting the "
+        "collection would orphan their files. Remove the attachments first: for each such document "
+        "(e.g. " + ", ".join(f"'{i}'" for i in sample) + (", ..." if count > len(sample) else "") + ") call "
+        f"delete_attachment(collection='{collection}', doc_id=<id>, attachment_id=<id>) for every "
+        "attachment (list_attachments shows them), then call delete_collection again -- each retry "
+        "reports what is left."
+    )
+
+
 def register(mcp: FastMCP) -> None:
     @mcp.tool
     def list_collections() -> list[dict]:
@@ -88,17 +113,23 @@ def register(mcp: FastMCP) -> None:
         """Permanently delete a collection: its schema AND every document in it.
 
         This cannot be undone -- pass confirm=True explicitly to proceed.
+        Refuses while any document still has attachments (their files would be
+        orphaned): delete those with delete_attachment first, then retry.
         To remove individual documents instead, use delete_document.
         """
         if cosmos_service.is_protected_collection_name(collection):
             raise ValueError(f"'{collection}' is a reserved system name and cannot be deleted this way")
+        user = current_user()
+        cosmos_service.get_schema_doc(user, collection)  # raises if it doesn't exist
+        blocked = _attachments_block_message(
+            cosmos_service.get_or_create_collection_container(user, collection), collection)
+        if blocked:
+            raise ValueError(blocked)
         if not confirm:
             raise ValueError(
                 f"this permanently deletes collection '{collection}' and all its documents -- "
                 "call again with confirm=True to proceed"
             )
-        user = current_user()
-        cosmos_service.get_schema_doc(user, collection)  # raises if it doesn't exist
         cosmos_service.delete_collection_container(user, collection)
         cosmos_service.get_schemas_container(user).delete_item(item=collection, partition_key=collection)
         return {"deleted_collection": collection}
