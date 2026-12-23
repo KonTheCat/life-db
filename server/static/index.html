@@ -291,6 +291,46 @@
 
     <section id="faq">
       <h2>Questions</h2>
+      <details id="files"><summary>How do file uploads and downloads work, and what do I have to switch on?</summary>
+        <p>
+          File contents never pass through the chat or through LifeDB's server. Claude asks LifeDB for a
+          short-lived signed link to your private storage, then uses the code-running sandbox that Claude provides
+          to send or fetch the file directly. That last step is what needs a setting changed in Claude.
+        </p>
+        <p><strong>Uploading a file</strong></p>
+        <ul class="clean">
+          <li>Claude asks LifeDB for an upload link. It is write-only, covers one file and expires after 10 minutes.</li>
+          <li>Claude's sandbox sends your file to that link with <code>curl</code>.</li>
+          <li>Claude tells LifeDB it's done. LifeDB checks the file arrived (and, if Claude supplies a checksum, that it's intact, deleting it if not) and attaches it to the record.</li>
+          <li>Small text (up to 256 KiB, like notes, markdown or CSV) skips all this and goes straight through LifeDB, so it works without the setting below.</li>
+        </ul>
+        <p><strong>Downloading a file</strong></p>
+        <ul class="clean">
+          <li>Claude asks LifeDB for a read-only link to the file, valid for 15 minutes by default and 60 at most.</li>
+          <li>Either Claude's sandbox fetches it, for example to merge several files into one PDF, or Claude gives you the link to open yourself.</li>
+          <li>Anyone holding a link can use it until it expires, so treat links like passwords and don't paste them anywhere public. Ask for a fresh one when you need it.</li>
+        </ul>
+        <p><strong>The setting that makes it work</strong></p>
+        <p>
+          The sandbox has no internet access by default beyond package sites such as PyPI and npm, so it can't reach your
+          storage until you allow it. Two things must be on:
+        </p>
+        <ul class="clean">
+          <li><strong>Code execution and file creation</strong>, in Claude under <strong>Settings → Capabilities</strong> (newer layouts call it "Create and edit files").</li>
+          <li><strong>Network access to the storage host.</strong> Allow exactly <code>{{STORAGE_HOST}}</code>.</li>
+        </ul>
+        <p>Where you do that depends on your plan:</p>
+        <ul class="clean">
+          <li><strong>Free, Pro and Max:</strong> turn on <strong>Allow network egress</strong> in the same Capabilities screen. Personal plans show a single switch, not a domain list, so I can't promise it covers this host. If an upload fails with a "blocked" or 403 error from the sandbox, that's why: send me a screenshot (see the next question).</li>
+          <li><strong>Team and Enterprise:</strong> only an organization owner can change it. In <strong>Organization settings → Capabilities</strong>, turn on network egress and choose <strong>package managers and specific domains</strong>, then add <code>{{STORAGE_HOST}}</code>. Enterprise ships with egress off.</li>
+          <li>Choosing <strong>All domains</strong> also works, but it lets the sandbox reach the whole internet, so prefer the single-host allowlist.</li>
+        </ul>
+        <p>
+          Reading and writing records, search, reminders and text attachments don't need any of this. If you never
+          upload or download files, leave network access as it is.
+          Claude also limits file sizes in its own sandbox (30 MB per file in its file-creation feature), and I haven't
+          tested very large files, so expect trouble above that.
+        </p></details>
       <details><summary>Does it work outside Claude?</summary>
         <p>It should. LifeDB is a standard remote MCP server, so any AI app that can connect to one over HTTP and sign in with OAuth can use it with the same URL as above. Claude is the only client I build and test against, so with anything else expect to be the first to find the rough edges, and tell me what you find. It has no app or web interface of its own, so you always use it through an AI assistant.</p></details>
       <details><summary>Which clients can't connect?</summary>

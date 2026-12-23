@@ -4,6 +4,7 @@ import html
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -107,6 +108,9 @@ async def landing_page(request: Request) -> HTMLResponse:
     base = canonical_url(os.environ.get("MCP_BASE_URL") or str(request.base_url))
     page = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
     page = page.replace("{{CONNECTOR_URL}}", html.escape(f"{base}/mcp"))
+    # The host Claude's sandbox must be allowed to reach: where upload/download links point.
+    storage_host = urlsplit(os.environ.get("AZURE_STORAGE_ACCOUNT_URL", "")).hostname or "*.blob.core.windows.net"
+    page = page.replace("{{STORAGE_HOST}}", html.escape(storage_host))
     return HTMLResponse(page, headers=_LANDING_HEADERS)
 
 

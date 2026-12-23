@@ -178,3 +178,18 @@ def test_landing_page_falls_back_to_request_host(landing, monkeypatch):
     with TestClient(landing.mcp.http_app(), base_url="https://host.test") as c:
         assert "https://host.test/mcp" in c.get("/").text
 
+
+
+def test_landing_page_names_the_storage_host(landing, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_URL", "https://acct123.blob.core.windows.net/")
+    with TestClient(landing.mcp.http_app()) as c:
+        text = c.get("/").text
+    assert "acct123.blob.core.windows.net" in text
+    assert "{{STORAGE_HOST}}" not in text
+
+
+def test_landing_page_storage_host_falls_back_to_wildcard(landing, monkeypatch):
+    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_URL", raising=False)
+    with TestClient(landing.mcp.http_app()) as c:
+        text = c.get("/").text
+    assert "*.blob.core.windows.net" in text and "{{STORAGE_HOST}}" not in text
