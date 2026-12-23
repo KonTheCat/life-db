@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>LifeDB: a database Claude builds and keeps for you</title>
+<meta name="description" content="LifeDB is a personal database for Claude. Claude designs the structure, stores your notes, tasks and files, recalls them by meaning, and reminds you on Telegram. Invite only.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23131a2b'/%3E%3Cellipse cx='16' cy='9' rx='9' ry='3.5' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3Cpath d='M7 9v14c0 2 4 3.5 9 3.5s9-1.5 9-3.5V9' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3Cpath d='M7 16c0 2 4 3.5 9 3.5s9-1.5 9-3.5' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0e17;
+    --bg-soft: #10141f;
+    --card: #141926;
+    --line: #232a3b;
+    --text: #e6e9f2;
+    --muted: #9aa3b8;
+    --accent: #7aa2ff;
+    --accent-ink: #0b0e17;
+    --accent-soft: rgba(122, 162, 255, 0.12);
+    --code-bg: #0d111b;
+    --shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 8px 30px rgba(0, 0, 0, 0.35);
+  }
+  [data-theme="light"] {
+    --bg: #f6f7fb;
+    --bg-soft: #eef0f6;
+    --card: #ffffff;
+    --line: #dde1ec;
+    --text: #151a2a;
+    --muted: #5b647a;
+    --accent: #2f5bd8;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(47, 91, 216, 0.09);
+    --code-bg: #f0f2f8;
+    --shadow: 0 1px 2px rgba(20, 30, 60, 0.06), 0 8px 24px rgba(20, 30, 60, 0.06);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body::before {
+    content: "";
+    position: fixed; inset: 0; z-index: -1;
+    background:
+      radial-gradient(60rem 30rem at 15% -10%, var(--accent-soft), transparent 60%),
+      radial-gradient(40rem 24rem at 95% 0%, rgba(160, 120, 255, 0.07), transparent 60%);
+    pointer-events: none;
+  }
+  a { color: var(--accent); text-underline-offset: 3px; }
+  a:hover { text-decoration-thickness: 2px; }
+  code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  code { font-size: 0.9em; background: var(--code-bg); border: 1px solid var(--line); padding: 0.1em 0.4em; border-radius: 6px; }
+
+  .wrap { max-width: 920px; margin: 0 auto; padding: 0 24px; }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.01em; font-size: 1.1rem; }
+  .brand svg { width: 26px; height: 26px; }
+  nav { display: flex; align-items: center; gap: 22px; font-size: 0.93rem; }
+  nav a { color: var(--muted); text-decoration: none; }
+  nav a:hover { color: var(--text); }
+  .toggle {
+    appearance: none; background: var(--card); color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 12px; font: inherit; font-size: 0.85rem; cursor: pointer;
+  }
+  .toggle:hover { color: var(--text); border-color: var(--accent); }
+
+  .hero { padding: 64px 0 40px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 0.82rem; color: var(--muted);
+    border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 5px 12px;
+  }
+  .pill i { width: 7px; height: 7px; border-radius: 50%; background: #5fd38d; box-shadow: 0 0 0 3px rgba(95, 211, 141, 0.18); }
+  h1 { font-size: clamp(2.2rem, 5.5vw, 3.5rem); line-height: 1.08; letter-spacing: -0.03em; margin: 22px 0 18px; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .lede { font-size: 1.2rem; color: var(--muted); max-width: 40rem; margin: 0 0 30px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn {
+    display: inline-block; text-decoration: none; font-weight: 600; font-size: 0.97rem;
+    padding: 11px 20px; border-radius: 10px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--accent-ink);
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+  .btn.ghost:hover { border-color: var(--accent); }
+
+  section { padding: 44px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: 1.65rem; letter-spacing: -0.02em; margin: 0 0 8px; }
+  .sub { color: var(--muted); margin: 0 0 26px; max-width: 42rem; }
+
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(255px, 1fr)); }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; box-shadow: var(--shadow);
+  }
+  .card h3 { margin: 0 0 6px; font-size: 1.02rem; letter-spacing: -0.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+  .ico { width: 34px; height: 34px; border-radius: 9px; background: var(--accent-soft); color: var(--accent);
+         display: grid; place-items: center; margin-bottom: 12px; }
+  .ico svg { width: 18px; height: 18px; }
+
+  ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 0; display: grid; gap: 14px; }
+  ol.steps > li {
+    counter-increment: s; position: relative; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 18px 20px 18px 64px; box-shadow: var(--shadow);
+  }
+  ol.steps > li::before {
+    content: counter(s); position: absolute; left: 18px; top: 18px; width: 30px; height: 30px; border-radius: 50%;
+    display: grid; place-items: center; font-weight: 700; font-size: 0.9rem;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--line);
+  }
+  ol.steps h3 { margin: 0 0 4px; font-size: 1.02rem; }
+  ol.steps p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+  ol.steps p + p { margin-top: 8px; }
+
+  .urlbox {
+    display: flex; align-items: stretch; margin-top: 12px; border: 1px solid var(--line);
+    border-radius: 10px; overflow: hidden; background: var(--code-bg);
+  }
+  .urlbox code { flex: 1; border: 0; border-radius: 0; background: transparent; padding: 10px 14px; font-size: 0.93rem;
+                 overflow-x: auto; white-space: nowrap; color: var(--text); }
+  .urlbox button {
+    appearance: none; border: 0; border-left: 1px solid var(--line); background: var(--card); color: var(--muted);
+    padding: 0 16px; font: inherit; font-size: 0.85rem; cursor: pointer;
+  }
+  .urlbox button:hover { color: var(--text); }
+
+  .prompts { display: grid; gap: 12px; }
+  .prompt {
+    background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 10px; padding: 14px 18px; font-size: 0.98rem;
+  }
+  .prompt small { display: block; color: var(--muted); margin-top: 4px; font-size: 0.85rem; }
+
+  ul.clean { margin: 0; padding-left: 1.2em; color: var(--muted); }
+  ul.clean li { margin: 8px 0; }
+  ul.clean strong { color: var(--text); font-weight: 600; }
+
+  details { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
+  summary { cursor: pointer; font-weight: 600; }
+  details p { margin: 10px 0 0; color: var(--muted); font-size: 0.95rem; }
+
+  footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 0.88rem; }
+  footer .row { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; }
+
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  @media (max-width: 600px) {
+    nav a.hide-sm { display: none; }
+    .hero { padding-top: 36px; }
+    ol.steps > li { padding-left: 58px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--accent)" aria-hidden="true">
+        <ellipse cx="16" cy="9" rx="9" ry="3.5"/><path d="M7 9v14c0 2 4 3.5 9 3.5s9-1.5 9-3.5V9"/><path d="M7 16c0 2 4 3.5 9 3.5s9-1.5 9-3.5"/>
+      </svg>
+      LifeDB
+    </div>
+    <nav>
+      <a class="hide-sm" href="#what">What it does</a>
+      <a class="hide-sm" href="#access">Get access</a>
+      <a class="hide-sm" href="#privacy">Your data</a>
+      <button class="toggle" id="theme" type="button" aria-label="Switch between dark and light theme">Light</button>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <span class="pill"><i></i> Invite only</span>
+      <h1>A database that <em>Claude</em> builds and keeps for you.</h1>
+      <p class="lede">
+        LifeDB is a private place for the things you want Claude to remember: notes, tasks, plans,
+        reading lists, receipts. You don't design a schema or fill in forms. Claude decides what structure
+        fits, stores it, finds it again later, and nudges you when something is due.
+      </p>
+      <div class="cta">
+        <a class="btn" href="mailto:kon@konthecat.com?subject=LifeDB%20access%20request">Request access</a>
+        <a class="btn ghost" href="#access">How it works</a>
+      </div>
+    </div>
+
+    <section id="what">
+      <h2>What it does</h2>
+      <p class="sub">LifeDB is an MCP server, built and tested with Claude. Once it's added as a connector, Claude can use it in any conversation, and what it stored last week is still there today.</p>
+      <div class="grid">
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h16"/></svg></div>
+          <h3>Claude designs the structure</h3>
+          <p>Ask Claude to keep track of something new and it creates a collection with the fields that make sense, then checks existing ones first so you don't end up with "tasks", "todo" and "todos".</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+          <h3>Recall by meaning</h3>
+          <p>Search across everything by what it's about, not just the words you used. "That idea about the garden" finds it even if the note never says "garden".</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10 21a2 2 0 0 0 4 0"/></svg></div>
+          <h3>Reminders on Telegram</h3>
+          <p>Ask Claude to remind you and the message arrives in Telegram at the time you chose. Linking Telegram is optional and takes one tap.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 8"/></svg></div>
+          <h3>Files attached to your records</h3>
+          <p>Keep a PDF, a photo or a text file with the document it belongs to, and get a short-lived download link whenever you need it.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+          <h3>Separate for every person</h3>
+          <p>Each user gets their own database and file storage. You see your data and nobody else's.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4M5 21h14"/></svg></div>
+          <h3>Take it all with you</h3>
+          <p>Ask Claude for an export and get a zip of your documents, schemas, reminders and, if you want them, your files.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="access">
+      <h2>Get access</h2>
+      <p class="sub">LifeDB is run by one person and is invited by hand, so there is no public sign-up. It takes a few minutes.</p>
+      <ol class="steps">
+        <li>
+          <h3>Email me</h3>
+          <p>Write to <a href="mailto:kon@konthecat.com?subject=LifeDB%20access%20request">kon@konthecat.com</a> from, or naming, the email address you want to sign in with.</p>
+        </li>
+        <li>
+          <h3>Wait for the invite</h3>
+          <p>I'll create your account, which takes about a minute, and reply when it's ready. You'll sign in with that email address.</p>
+        </li>
+        <li>
+          <h3>Add LifeDB to Claude</h3>
+          <p>In Claude, open <strong>Customize → Connectors → Add custom connector</strong>, name it <code>LifeDB</code> and paste this server URL:</p>
+          <div class="urlbox">
+            <code id="url">{{CONNECTOR_URL}}</code>
+            <button type="button" id="copy">Copy</button>
+          </div>
+          <p>If Claude asks which OAuth client to use, choose <strong>Claude's published identity</strong>. Leave the rest as it is.</p>
+        </li>
+        <li>
+          <h3>Sign in</h3>
+          <p>Click <strong>Connect</strong>. A sign-in page opens and emails you a one-time code. Enter it and you're connected. No password to remember.</p>
+        </li>
+      </ol>
+      <p class="sub" style="margin-top: 18px">
+        You need a Claude account that can add custom connectors. The Free plan allows one, which is enough for LifeDB.
+        Using a different AI app? Give it the same URL, see <a href="#faq">the questions below</a>.
+      </p>
+    </section>
+
+    <section id="use">
+      <h2>Using it</h2>
+      <p class="sub">There's nothing to learn. Talk to Claude the way you normally would and mention LifeDB when you want something kept or found.</p>
+      <div class="prompts">
+        <div class="prompt">Save this in LifeDB: I want to read <em>The Overstory</em>, a friend recommended it.
+          <small>Claude creates or reuses a reading list and adds the entry.</small></div>
+        <div class="prompt">What did I decide about the kitchen renovation?
+          <small>Searches by meaning across all your collections.</small></div>
+        <div class="prompt">Remind me on Friday at 9 to renew my passport.
+          <small>Schedules a reminder, delivered on Telegram once you've linked it.</small></div>
+        <div class="prompt">Link my Telegram so reminders can reach me.
+          <small>Claude gives you a one-time link to open in Telegram.</small></div>
+        <div class="prompt">Export all my data, with attachments.
+          <small>Builds a zip and gives you a download link that works for 24 hours.</small></div>
+      </div>
+    </section>
+
+    <section id="privacy">
+      <h2>Your data</h2>
+      <p class="sub">This is a personal project run by an individual, not a company. Here is what that means.</p>
+      <ul class="clean">
+        <li><strong>Separate storage per user.</strong> Your records and files live in a database and storage container created for you alone, on Microsoft Azure.</li>
+        <li><strong>What gets processed elsewhere.</strong> Text is sent to Azure OpenAI to create the search index, and Claude sees whatever it reads from LifeDB in your conversations, under your Claude account's own terms.</li>
+        <li><strong>The operator's access.</strong> The admin tools manage accounts, not content, and there is no "view as user" feature. But I run the infrastructure, so I can technically reach stored data in Azure. Don't put in anything you wouldn't be comfortable trusting me with.</li>
+        <li><strong>What's logged.</strong> The server logs which user called which tool, never the content.</li>
+        <li><strong>Leaving.</strong> Export everything whenever you like. Exports are deleted after 7 days. Ask me to delete your account and the data goes with it.</li>
+        <li><strong>No guarantees.</strong> It's a hobby-scale service. Keep your own backup of anything important, which the export makes easy.</li>
+      </ul>
+    </section>
+
+    <section id="faq">
+      <h2>Questions</h2>
+      <details><summary>Does it work outside Claude?</summary>
+        <p>It should. LifeDB is a standard remote MCP server, so any AI app that can connect to one over HTTP and sign in with OAuth can use it with the same URL as above. Claude is the only client I build and test against, so with anything else expect to be the first to find the rough edges, and tell me what you find. It has no app or web interface of its own, so you always use it through an AI assistant.</p></details>
+      <details><summary>Which clients can't connect?</summary>
+        <p>Ones that only run local servers, and ones that can only send a fixed token or header instead of doing an OAuth sign-in. Invited users sign in through the OAuth flow, so those clients have no way in.</p></details>
+      <details><summary>Do I need Telegram?</summary>
+        <p>Only for reminders. Notes, search, files and export work without it.</p></details>
+      <details><summary>Can I see or edit what's stored?</summary>
+        <p>Ask Claude. It can list your collections, show their structure, and read, change or delete any record. Or request an export and read it yourself.</p></details>
+      <details id="broke"><summary>Something broke. What should I send?</summary>
+        <p>
+          Email <a href="mailto:kon@konthecat.com?subject=LifeDB%20problem&amp;body=Screenshot%20attached%3A%20yes%0D%0A%0D%0AWhat%20I%20asked%20Claude%3A%0D%0A%0D%0AWhat%20I%20expected%3A%0D%0A%0D%0AWhat%20happened%20instead%3A%0D%0A%0D%0AWhen%20it%20happened%20(date%2C%20time%20and%20time%20zone)%3A%0D%0A%0D%0AWhere%20I%20was%20using%20Claude%20(website%2C%20desktop%20app%2C%20phone)%3A%0D%0A">kon@konthecat.com</a>.
+          I can't look up your conversation, and the server deliberately keeps no record of what you stored or said,
+          only which tool was called and when. So a report that says "it didn't work" is one I can't act on. Please include:
+        </p>
+        <ul class="clean">
+          <li><strong>A screenshot</strong> of the whole error or odd reply, including the tool name or error text if Claude shows it. Expand the tool call in the chat if you can.</li>
+          <li><strong>What you asked Claude</strong>, word for word if you can, and what you expected to happen.</li>
+          <li><strong>When it happened</strong>, with your time zone, so I can match it to the server's log.</li>
+          <li><strong>Where you were</strong>: the Claude website, desktop app or phone, and whether it worked before.</li>
+          <li><strong>One problem per email</strong>, and whether it happens every time or only sometimes.</li>
+        </ul>
+        <p>
+          Please blur or leave out anything private in the screenshot. I only need the error, not the contents of your notes.
+          If it looks like a connection problem, try disconnecting and reconnecting LifeDB in Claude's connector settings first, and tell me if that changed anything.
+        </p></details>
+    </section>
+  </main>
+
+  <footer>
+    <div class="row">
+      <span>LifeDB &middot; a personal project &middot; <a href="mailto:kon@konthecat.com">kon@konthecat.com</a></span>
+      <span>An open Model Context Protocol server</span>
+    </div>
+  </footer>
+</div>
+
+<script>
+  (function () {
+    var root = document.documentElement, btn = document.getElementById("theme");
+    function apply(t) {
+      root.setAttribute("data-theme", t);
+      btn.textContent = t === "dark" ? "Light" : "Dark";
+    }
+    var saved = null;
+    try { saved = localStorage.getItem("lifedb-theme"); } catch (e) {}
+    apply(saved === "light" ? "light" : "dark");
+    btn.addEventListener("click", function () {
+      var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      apply(next);
+      try { localStorage.setItem("lifedb-theme", next); } catch (e) {}
+    });
+
+    var copy = document.getElementById("copy"), url = document.getElementById("url");
+    copy.addEventListener("click", function () {
+      var done = function () { copy.textContent = "Copied"; setTimeout(function () { copy.textContent = "Copy"; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url.textContent.trim()).then(done, function () {});
+      } else {
+        var r = document.createRange(); r.selectNodeContents(url);
+        var s = getSelection(); s.removeAllRanges(); s.addRange(r);
+      }
+    });
+  })();
+</script>
+</body>
+</html>

@@ -1,13 +1,15 @@
 import asyncio
 import hmac
+import html
 import logging
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 load_dotenv()
 
@@ -80,6 +82,32 @@ export.register(mcp)
 admin.register(mcp)
 attachments.register(mcp)
 time_tool.register(mcp)
+
+
+_STATIC_DIR = Path(__file__).parent / "static"
+
+# Public page, outside OAuth like the webhook: it only explains the service. No
+# external requests (fonts, scripts, images), so the CSP can shut everything else off.
+_LANDING_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "public, max-age=300",
+}
+
+
+@mcp.custom_route("/", methods=["GET", "HEAD"])
+async def landing_page(request: Request) -> HTMLResponse:
+    """What LifeDB is, how to get access and how to connect it."""
+    from services.auth import canonical_url
+
+    base = canonical_url(os.environ.get("MCP_BASE_URL") or str(request.base_url))
+    page = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    page = page.replace("{{CONNECTOR_URL}}", html.escape(f"{base}/mcp"))
+    return HTMLResponse(page, headers=_LANDING_HEADERS)
 
 
 _webhook_limiter = None

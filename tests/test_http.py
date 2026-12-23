@@ -148,3 +148,33 @@ def test_webhook_is_rate_limited(webhook):
     with TestClient(main.mcp.http_app()) as c:
         codes = [c.post("/telegram/webhook", json={"message": {}}, headers=h).status_code for _ in range(32)]
     assert codes.count(429) == 2
+
+
+# --- Landing page --------------------------------------------------------------
+
+
+@pytest.fixture
+def landing(monkeypatch):
+    monkeypatch.delenv("MCP_TRANSPORT", raising=False)
+    monkeypatch.setenv("MCP_BASE_URL", "https://Life-DB.Example.com/")
+    import main
+
+    return main
+
+
+def test_landing_page_is_public_and_shows_connector_url(landing):
+    with TestClient(landing.mcp.http_app()) as c:
+        r = c.get("/")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert f"{CANON}/mcp" in r.text
+    assert "{{CONNECTOR_URL}}" not in r.text
+    assert "kon@konthecat.com" in r.text
+    assert "default-src 'none'" in r.headers["content-security-policy"]
+
+
+def test_landing_page_falls_back_to_request_host(landing, monkeypatch):
+    monkeypatch.delenv("MCP_BASE_URL")
+    with TestClient(landing.mcp.http_app(), base_url="https://host.test") as c:
+        assert "https://host.test/mcp" in c.get("/").text
+
