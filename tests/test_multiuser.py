@@ -5,7 +5,10 @@ from unittest.mock import MagicMock
 import fakes
 import pytest
 
-from services import cosmos, notifications, provisioning, storage, telegram_link, users
+from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceNotFoundError
+from azure.storage.blob import StorageErrorCode
+
+from services import cosmos, export as export_service, notifications, provisioning, storage, telegram_link, users
 
 ACCOUNT = "acct"
 RG = "rg"
@@ -784,18 +787,114 @@ def test_owner_tool_results_never_carry_data_links(tools, admin):
 # --- user-side export ---------------------------------------------------------------
 
 
+def _http(status, code=None):
+    """An Azure storage error as the SDK builds it: error_code is a StorageErrorCode enum, whose
+    str() is 'StorageErrorCode.LEASE_ID_MISSING', not the service's 'LeaseIdMissing'."""
+    e = HttpResponseError("blob error")
+    e.status_code = status
+    e.error_code = code
+    return e
+
+
+class FakeLease:
+    def __init__(self, container, name):
+        self.container, self.name, self.id = container, name, f"lease-{name}"
+
+    def renew(self):
+        assert self.container.leases.get(self.name) == self.id
+
+    def release(self):
+        self.container.leases.pop(self.name, None)
+
+
+class FakeDownload:
+    def __init__(self, data):
+        self.data = data
+
+    def readall(self):
+        return self.data
+
+    def chunks(self):
+        for i in range(0, len(self.data), 2):  # small chunks, so streaming has several to join
+            yield self.data[i : i + 2]
+
+
+class FakeBlobClient:
+    def __init__(self, container, name):
+        self.c, self.name = container, name
+
+    def upload_blob(self, data, overwrite=False, lease=None, **kw):
+        # As in Azure, the lease is checked before the "already exists" precondition: a write to a
+        # leased blob without its lease id fails with LeaseIdMissing, whatever `overwrite` says.
+        holder = self.c.leases.get(self.name)
+        if holder and lease is None:
+            raise _http(412, StorageErrorCode.LEASE_ID_MISSING)
+        if holder and lease.id != holder:
+            raise _http(412, StorageErrorCode.LEASE_ID_MISMATCH_WITH_BLOB_OPERATION)
+        if self.name in self.c.blobs and not overwrite:
+            raise ResourceExistsError("exists")
+        self.c.blobs[self.name] = data if isinstance(data, bytes) else data.read()
+
+    def acquire_lease(self, lease_duration=-1):
+        if self.name not in self.c.blobs:
+            raise ResourceNotFoundError("no blob")
+        if self.name in self.c.leases:
+            raise _http(409, StorageErrorCode.LEASE_ALREADY_PRESENT)
+        lease = FakeLease(self.c, self.name)
+        self.c.leases[self.name] = lease.id
+        return lease
+
+    def get_blob_properties(self):
+        status = "locked" if self.name in self.c.leases else "unlocked"
+        return SimpleNamespace(lease=SimpleNamespace(status=status), size=len(self.c.blobs[self.name]))
+
+    def download_blob(self):
+        return self.c.download_blob(self.name)
+
+    def stage_block(self, block_id, data):
+        self.c.stage_calls.append((self.name, block_id, len(data)))
+        self.c.staged[(self.name, block_id)] = data
+
+    def commit_block_list(self, blocks, content_settings=None, tags=None):
+        if tags and self.c.reject_tags:
+            raise _http(403)
+        self.c.blobs[self.name] = b"".join(self.c.staged[(self.name, b.id)] for b in blocks)
+        self.c.tags[self.name] = tags
+
+    def delete_blob(self):
+        del self.c.blobs[self.name]
+
+
 class FakeBlobContainer:
     def __init__(self):
         self.blobs: dict[str, bytes] = {}
+        self.leases: dict[str, str] = {}
+        self.staged: dict[tuple, bytes] = {}
+        self.stage_calls: list[tuple] = []
+        self.tags: dict[str, dict | None] = {}
+        self.modified: dict[str, datetime] = {}
+        self.fail_download: set[str] = set()
+        self.on_download = None  # called with the name of each attachment read, mid-build
+        self.reject_tags = False
 
     def list_blobs(self, name_starts_with=None):
         for name, data in sorted(self.blobs.items()):
             if name_starts_with is None or name.startswith(name_starts_with):
-                yield SimpleNamespace(name=name, size=len(data), last_modified=datetime(2026, 1, 1, tzinfo=timezone.utc))
+                yield SimpleNamespace(
+                    name=name, size=len(data), last_modified=self.modified.get(name, datetime.now(timezone.utc))
+                )
 
-    def upload_blob(self, name, data, overwrite=False, content_settings=None):
-        assert overwrite is False and name not in self.blobs
-        self.blobs[name] = data.read()
+    def get_blob_client(self, name):
+        return FakeBlobClient(self, name)
+
+    def download_blob(self, name):
+        if self.on_download and not name.startswith("_exports/"):
+            self.on_download(name)
+        if name in self.fail_download:
+            raise RuntimeError("storage fell over")
+        if name not in self.blobs:
+            raise ResourceNotFoundError("gone")
+        return FakeDownload(self.blobs[name])
 
     def delete_blob(self, name):
         del self.blobs[name]
@@ -814,6 +913,14 @@ def blobs(monkeypatch):
     return container
 
 
+@pytest.fixture
+def background(monkeypatch):
+    """Background builds are held in a list until the test runs them."""
+    pending = []
+    monkeypatch.setattr(export_service, "_spawn", pending.append)
+    return pending
+
+
 def _read_zip(data: bytes):
     import io
     import json
@@ -823,54 +930,196 @@ def _read_zip(data: bytes):
     return z, json.loads(z.read("manifest.json"))
 
 
-def test_export_zips_the_callers_own_documents_into_their_own_container(tools, blobs):
+def _zips(blobs):
+    return sorted(n for n in blobs.blobs if n.startswith("_exports/") and n.endswith(".zip"))
+
+
+def _seed(blobs):
+    """User a: one document with a present and a missing attachment, plus one stray file."""
     add_user("a")
-    add_user("b")
     ep = fakes.endpoint(ACCOUNT)
     fakes.STORE[(ep, "u-a", "tasks")] = {
-        "t1": {"id": "t1", "title": "mine", "_rid": "r", "_etag": "e", "_ts": 1, "attachments": [{"blob_name": "tasks/t1/x"}]}
+        "t1": {
+            "id": "t1", "title": "mine", "_rid": "r", "_etag": "e", "_ts": 1,
+            "attachments": [
+                {"id": "att1", "filename": "a.txt", "blob_name": "tasks/t1/att1-a.txt", "size": 5},
+                {"id": "att2", "filename": "gone.txt", "blob_name": "tasks/t1/att2-gone.txt", "size": 3},
+            ],
+        }
     }
     fakes.STORE[(ep, "u-a", "_search_index")] = {"v": {"id": "v", "vector": [0.1]}}
-    fakes.STORE[(ep, "u-b", "tasks")] = {"t9": {"id": "t9", "title": "someone else's"}}
-    blobs.blobs["tasks/t1/x"] = b"file"
+    blobs.blobs["tasks/t1/att1-a.txt"] = b"hello"
+    blobs.blobs["tasks/t9/stray-b.txt"] = b"orphan!"
+
+
+def test_export_zips_the_callers_own_documents_into_their_own_container(tools, blobs):
+    _seed(blobs)
+    add_user("b")
+    fakes.STORE[(fakes.endpoint(ACCOUNT), "u-b", "tasks")] = {"t9": {"id": "t9", "title": "someone else's"}}
 
     r = tools.as_("user_a")("export_my_data")
 
-    assert r["name"].startswith("_exports/") and r["name"].endswith(".zip")
+    assert r["state"] == "ready" and r["name"].startswith("_exports/") and r["name"].endswith(".zip")
     assert r["url"].startswith("https://blob/u-a/_exports/") and r["documents"]["tasks"] == 1
     z, manifest = _read_zip(blobs.blobs[r["name"]])
-    assert "someone else's" not in z.read("data/tasks.jsonl").decode()
-    assert "data/_search_index.jsonl" not in z.namelist()
     line = z.read("data/tasks.jsonl").decode()
-    assert "mine" in line and "_etag" not in line and "_rid" not in line
-    assert [a["blob_name"] for a in manifest["attachments"]] == ["tasks/t1/x"]  # listed, not copied
-    assert "file" not in "".join(z.read(n).decode(errors="ignore") for n in z.namelist() if n.startswith("data/"))
+    assert "mine" in line and "someone else's" not in line and "_etag" not in line and "_rid" not in line
+    assert "data/_search_index.jsonl" not in z.namelist()
+    # Without include_attachments no file is copied, but everything is accounted for.
+    assert not [n for n in z.namelist() if n.startswith("attachments/")]
+    att = manifest["attachments"]
+    assert att["included"] is False and att["referenced"] == 2
+    assert att["files"] == [{"blob_name": "tasks/t1/att1-a.txt", "size": 5}]
+    assert att["missing"] == [{"blob_name": "tasks/t1/att2-gone.txt", "document": "tasks/t1"}]
+    assert att["orphaned"] == [{"blob_name": "tasks/t9/stray-b.txt", "size": 7}]
+    assert r["attachments"] == {"included": False, "files": 1, "missing": 1, "orphaned": 1}
+    assert blobs.tags[r["name"]] == {"lifedb-kind": "export"}  # what the lifecycle rule selects on
+    assert blobs.leases == {}  # the build released its lock
 
 
-def test_export_keeps_only_the_newest_five(tools, blobs):
+def test_export_with_attachments_builds_in_the_background_and_includes_every_file(tools, blobs, background):
+    import zipfile
+
+    _seed(blobs)
+    started = tools.as_("user_a")("export_my_data", include_attachments=True)
+    assert started["state"] == "building" and "list_my_exports" in started["message"]
+    assert _zips(blobs) == []  # nothing yet: it has not run
+
+    building = tools("list_my_exports")
+    assert [r["state"] for r in building] == ["building"]
+
+    background.pop()()  # the background thread runs
+
+    rows = tools("list_my_exports")
+    assert [r["state"] for r in rows] == ["ready"]
+    z, manifest = _read_zip(blobs.blobs[rows[0]["name"]])
+    assert z.read("attachments/tasks/t1/att1-a.txt") == b"hello"
+    assert z.read("attachments/_orphaned/tasks/t9/stray-b.txt") == b"orphan!"
+    assert z.getinfo("attachments/tasks/t1/att1-a.txt").compress_type == zipfile.ZIP_STORED
+    assert z.getinfo("data/tasks.jsonl").compress_type == zipfile.ZIP_DEFLATED
+    att = manifest["attachments"]
+    assert att["included"] is True
+    assert att["files"] == [
+        {"blob_name": "tasks/t1/att1-a.txt", "size": 5, "entry": "attachments/tasks/t1/att1-a.txt"}
+    ]
+    assert att["orphaned"] == [
+        {"blob_name": "tasks/t9/stray-b.txt", "size": 7, "entry": "attachments/_orphaned/tasks/t9/stray-b.txt"}
+    ]
+    assert att["missing"] == [{"blob_name": "tasks/t1/att2-gone.txt", "document": "tasks/t1"}]  # finished anyway
+    assert blobs.leases == {}
+
+
+def test_only_one_export_builds_at_a_time_and_progress_is_visible(tools, blobs, background):
+    _seed(blobs)
+    tools.as_("user_a")("export_my_data", include_attachments=True)
+    for kwargs in ({}, {"include_attachments": True}):
+        with pytest.raises(ValueError, match="already in progress"):
+            tools("export_my_data", **kwargs)
+    (row,) = tools("list_my_exports")
+    assert row["state"] == "building" and row["include_attachments"] is True
+
+    background.pop()()
+    assert [r["state"] for r in tools("list_my_exports")] == ["ready"]
+    tools("export_my_data")  # free again
+
+
+def test_progress_is_published_while_a_build_runs_not_only_at_the_end(tools, blobs, background):
+    _seed(blobs)
+    seen = []
+    blobs.on_download = lambda name: seen.append(tools("list_my_exports")[0])
+    tools.as_("user_a")("export_my_data", include_attachments=True)
+    background.pop()()
+    first = seen[0]  # what a client polling during the build sees, before any file has been copied
+    assert first["state"] == "building" and first["progress"]["phase"] == "attachments"
+    assert first["progress"]["files_total"] == 2 and first["progress"]["bytes_total"] == 12
+    assert first["progress"]["files_done"] == 0
+
+
+def test_a_second_export_is_refused_even_when_azure_reports_the_lease_first(tools, blobs, background):
+    """Azure fails a write to a leased blob with LeaseIdMissing, not "already exists"."""
+    _seed(blobs)
+    tools.as_("user_a")("export_my_data", include_attachments=True)
+    with pytest.raises(ValueError, match="already in progress") as e:
+        tools("export_my_data")
+    assert "LeaseIdMissing" not in str(e.value) and "list_my_exports" in str(e.value)
+
+
+def test_a_new_export_replaces_the_previous_one_only_after_it_succeeds(tools, blobs, background):
+    _seed(blobs)
+    blobs.blobs["_exports/20200101T000000Z.zip"] = b"old"
+
+    blobs.fail_download.add("tasks/t1/att1-a.txt")
+    tools.as_("user_a")("export_my_data", include_attachments=True)
+    background.pop()()  # fails mid-build
+    assert _zips(blobs) == ["_exports/20200101T000000Z.zip"]  # the old export is untouched
+    (row,) = [r for r in tools("list_my_exports") if r["state"] == "failed"]
+    assert "storage fell over" in row["error"]
+    assert blobs.leases == {}  # released, so the user can simply try again
+
+    blobs.fail_download.clear()
+    tools("export_my_data", include_attachments=True)
+    background.pop()()
+    names = _zips(blobs)
+    assert len(names) == 1 and names[0] != "_exports/20200101T000000Z.zip"
+    assert [r["state"] for r in tools("list_my_exports")] == ["ready"]  # the failure is no longer shown
+
+
+def test_an_interrupted_build_is_reported_as_failed_and_does_not_block_a_new_one(tools, blobs):
+    import json
+
+    _seed(blobs)
+    # Left behind by a server that died mid-build: it says "building" but nothing holds the lease.
+    blobs.blobs["_exports/.job"] = json.dumps({"state": "building", "started_at": "2026-12-23T00:00:00+00:00"}).encode()
+    (row,) = tools.as_("user_a")("list_my_exports")
+    assert row["state"] == "failed" and "interrupted" in row["error"]
+    assert tools("export_my_data")["state"] == "ready"
+
+
+def test_exports_expire_after_seven_days(tools, blobs):
     add_user("a")
-    for i in range(1, 8):
-        blobs.blobs[f"_exports/2020010{i}T000000Z.zip"] = b"old"
-    tools.as_("user_a")("export_my_data")
-    names = [n for n in blobs.blobs if n.startswith("_exports/")]
-    assert len(names) == 5 and "_exports/20200101T000000Z.zip" not in names
+    now = datetime.now(timezone.utc)
+    blobs.blobs["_exports/20200101T000000Z.zip"] = b"old"
+    blobs.blobs["_exports/20200202T000000Z.zip"] = b"newer"
+    blobs.modified["_exports/20200101T000000Z.zip"] = now - timedelta(days=7, minutes=1)
+    blobs.modified["_exports/20200202T000000Z.zip"] = now - timedelta(days=6, hours=23)
 
-
-def test_list_my_exports_gives_fresh_links_newest_first(tools, blobs):
-    add_user("a")
-    blobs.blobs["_exports/20200101T000000Z.zip"] = b"1"
-    blobs.blobs["_exports/20200202T000000Z.zip"] = b"22"
     rows = tools.as_("user_a")("list_my_exports")
-    assert [r["name"] for r in rows] == ["_exports/20200202T000000Z.zip", "_exports/20200101T000000Z.zip"]
-    assert all(r["url"].startswith("https://blob/u-a/") for r in rows)
+    assert [r["name"] for r in rows] == ["_exports/20200202T000000Z.zip"]
+    assert _zips(blobs) == ["_exports/20200202T000000Z.zip"]
+
+
+def test_export_links_last_24_hours(tools, blobs):
+    _seed(blobs)
+    r = tools.as_("user_a")("export_my_data")
+    (row,) = tools("list_my_exports")
+    for link in (r, row):
+        left = datetime.fromisoformat(link["expires_at"]) - datetime.now(timezone.utc)
+        assert timedelta(hours=23, minutes=58) < left <= timedelta(hours=24)
+
+
+def test_export_still_succeeds_when_the_identity_cannot_set_blob_tags(tools, blobs):
+    _seed(blobs)
+    blobs.reject_tags = True
+    r = tools.as_("user_a")("export_my_data")
+    assert r["state"] == "ready" and blobs.tags[r["name"]] is None
+
+
+def test_export_streams_the_zip_into_the_blob_in_blocks(tools, blobs, monkeypatch):
+    _seed(blobs)
+    monkeypatch.setattr(export_service._BlobStream, "BLOCK", 64)
+    r = tools.as_("user_a")("export_my_data")
+    ids = [block_id for _, block_id, _ in blobs.stage_calls]
+    assert len(ids) > 3 and len(set(ids)) == len(ids) and len({len(i) for i in ids}) == 1
+    assert all(size == 64 for _, _, size in blobs.stage_calls[:-1])
+    z, _ = _read_zip(blobs.blobs[r["name"]])  # reassembled from the blocks, and a valid zip
+    assert z.testzip() is None and "mine" in z.read("data/tasks.jsonl").decode()
 
 
 def test_export_tools_take_no_target_user(tools):
     import asyncio
 
-    for name in ("export_my_data", "list_my_exports"):
-        tool = asyncio.run(tools_mcp_tool(tools, name))
-        assert tool.parameters.get("properties", {}) == {}
+    assert set(asyncio.run(tools_mcp_tool(tools, "export_my_data")).parameters["properties"]) == {"include_attachments"}
+    assert asyncio.run(tools_mcp_tool(tools, "list_my_exports")).parameters.get("properties", {}) == {}
 
 
 async def tools_mcp_tool(tools, name):

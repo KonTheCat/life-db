@@ -74,6 +74,32 @@ def test_delegation_key_refreshed_when_near_expiry(monkeypatch):
     assert client.get_user_delegation_key.call_count == 2
 
 
+def test_a_24_hour_link_gets_a_delegation_key_that_outlives_it(monkeypatch):
+    client = _key_client()
+    monkeypatch.setattr(storage, "_get_service_client", lambda: client)
+    url, expiry = storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 24 * 60)
+    key_expiry = client.get_user_delegation_key.call_args.args[1]
+    assert key_expiry >= expiry + timedelta(minutes=30)  # the SAS dies with its key, so the key must last longer
+
+
+def test_a_cached_12_hour_key_is_replaced_for_a_longer_link_then_reused(monkeypatch):
+    client = _key_client()
+    monkeypatch.setattr(storage, "_get_service_client", lambda: client)
+    storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 15)  # mints the usual 12h key
+    storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 24 * 60)  # too short for this link
+    assert client.get_user_delegation_key.call_count == 2
+    storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 24 * 60)
+    storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 15)
+    assert client.get_user_delegation_key.call_count == 2  # the long key now serves both
+
+
+def test_a_link_of_a_week_or_more_is_refused(monkeypatch):
+    client = _key_client()
+    monkeypatch.setattr(storage, "_get_service_client", lambda: client)
+    with pytest.raises(ValueError, match="7 days"):
+        storage.sas_url("attachments", "b", BlobSasPermissions(read=True), 7 * 24 * 60)
+
+
 def test_content_disposition_included(monkeypatch):
     client = _key_client()
     monkeypatch.setattr(storage, "_get_service_client", lambda: client)

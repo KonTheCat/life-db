@@ -27,9 +27,27 @@ are live in production at `https://lifedb.konthecat.com`; tests are in
 
 Owner tools work on accounts, never on content: there is no "act as user" argument and
 no owner-side export. `export_my_data` writes a zip (documents, schemas, notifications,
-manifest) into the caller's own blob container under `_exports/` and returns a 15-minute
-link to the caller only; attachments stay in place and are listed in the manifest. The
-newest 5 exports are kept. The owner can always pull data straight from Azure.
+manifest) into the caller's own blob container under `_exports/` and returns a 24-hour
+link to the caller only.
+
+- **Attachments.** By default they stay in place and the manifest lists them.
+  `include_attachments=true` makes a complete backup: every referenced file, plus orphaned
+  files (stored but referenced by no document) under `attachments/_orphaned/`; the manifest
+  also reports referenced files that are missing from storage. There is no size cap. The
+  zip is streamed into the blob (no temp file), and a build with attachments runs in the
+  background: the tool returns `building` and `list_my_exports` shows progress, then the link.
+- **One export per user.** A new one replaces the old only after it succeeds, and a second
+  build is refused while one runs. The lock is a 60 s lease on `_exports/.job`, renewed by the
+  build, so a server that dies mid-build frees it within a minute (shown as `failed`).
+- **Purge.** Exports are deleted after 7 days: the server drops expired ones whenever the
+  export tools run, and `infra/15-export-lifecycle.sh` adds a storage lifecycle rule (about
+  once a day) on the blob tag `lifedb-kind=export`, so exports of users who never come back
+  go too. The tag needs the identity to be Storage Blob Data Owner (`infra/08`); without it
+  exports still work but are untagged, so only the server-side purge covers them.
+- **Link lifetime.** Download links are signed with a user-delegation key, which expires
+  with the link; `storage._get_delegation_key` mints a longer key when a link needs one.
+
+The owner can always pull data straight from Azure.
 
 ## Managing users
 

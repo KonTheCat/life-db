@@ -61,8 +61,12 @@ def _clamp_minutes(minutes: int) -> int:
 
 # User-delegation keys are valid up to 7 days. We cache one for 12h and refresh
 # when under 30 min remain, so SAS generation doesn't call Entra on every request.
+# A SAS stops working when the key that signed it expires, so a link that outlives the
+# usual 12h (the 24h export links) gets a key minted to cover it.
 _DELEGATION_KEY_LIFETIME = timedelta(hours=12)
 _DELEGATION_KEY_MIN_REMAINING = timedelta(minutes=30)
+_DELEGATION_KEY_MARGIN = timedelta(hours=1)  # a long-lived key outlasts its longest link by this much
+_DELEGATION_KEY_MAX = timedelta(days=7) - timedelta(minutes=10)  # Azure's hard limit is 7 days
 _delegation_lock = threading.Lock()
 _delegation_key = None
 _delegation_key_expiry: datetime | None = None
@@ -78,8 +82,11 @@ def _get_delegation_key(service_client: BlobServiceClient, needed_until: datetim
             or _delegation_key_expiry - now < _DELEGATION_KEY_MIN_REMAINING
             or _delegation_key_expiry < needed_until
         ):
+            lifetime = max(_DELEGATION_KEY_LIFETIME, needed_until - now + _DELEGATION_KEY_MARGIN)
+            if lifetime > _DELEGATION_KEY_MAX:
+                raise ValueError("a download link cannot be valid for 7 days or more")
             # Start slightly in the past to tolerate clock skew.
-            expiry = now + _DELEGATION_KEY_LIFETIME
+            expiry = now + lifetime
             _delegation_key = service_client.get_user_delegation_key(now - timedelta(minutes=5), expiry)
             _delegation_key_expiry = expiry
         return _delegation_key

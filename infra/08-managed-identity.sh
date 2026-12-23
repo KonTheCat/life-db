@@ -28,7 +28,10 @@ assign_arm_role() {
 
 echo "== ARM (control-plane) roles =="
 assign_arm_role "Cosmos DB Operator" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.DocumentDB/databaseAccounts/$COSMOS_ACCOUNT"
-assign_arm_role "Storage Blob Data Contributor" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT"
+# Owner, not Contributor: only Owner may set blob index tags, which export_my_data uses to mark
+# exports for the 7-day lifecycle rule (infra/15). Without it exports still work, untagged.
+# Contributor, if already assigned from an earlier run, is redundant and can be removed.
+assign_arm_role "Storage Blob Data Owner" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT"
 assign_arm_role "Key Vault Secrets User" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.KeyVault/vaults/$KEY_VAULT"
 assign_arm_role "Cognitive Services OpenAI User" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.CognitiveServices/accounts/$AZURE_OPENAI_ACCOUNT"
 assign_arm_role "AcrPull" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$ACR_RESOURCE_GROUP/providers/Microsoft.ContainerRegistry/registries/$ACR_NAME"
