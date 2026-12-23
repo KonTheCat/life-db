@@ -144,7 +144,7 @@ def handle_wakeup(user_id: str | None, notification_id: str) -> dict:
     to the owner.
     """
     try:
-        user = users_service.load_user(user_id or users_service.OWNER_ID)
+        user = users_service.load_user(user_id or users_service.LEGACY_OWNER_ID)
     except users_service.UserError as e:
         # Disabled or deleted user: retrying cannot help, so drop the message.
         return {"id": notification_id, "status": "unknown", "action": f"skipped ({e})"}

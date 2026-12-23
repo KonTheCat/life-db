@@ -78,10 +78,10 @@ def tools(monkeypatch):
     """The real tool functions, with the caller selectable per call."""
     from fastmcp import FastMCP
 
-    from tools import attachments, documents, notifications as ntools, profile, schema, time_tool
+    from tools import admin, attachments, documents, export, notifications as ntools, profile, schema, time_tool
 
     mcp = FastMCP("t")
-    for m in (schema, documents, ntools, profile, attachments, time_tool):
+    for m in (schema, documents, ntools, profile, attachments, time_tool, admin, export):
         m.register(mcp)
     current = {"token": None}
     monkeypatch.setattr(users, "get_access_token", lambda: current["token"])
@@ -93,10 +93,23 @@ def tools(monkeypatch):
             return self
 
         def __call__(self, name, **kwargs):
+            """Call the tool function directly (FastMCP's own visibility filter bypassed, so the
+            checks inside the tool are what get exercised)."""
+            import asyncio
+            from unittest.mock import patch
+
+            with patch("fastmcp.server.server._get_auth_context", return_value=(True, None)):
+                tool = asyncio.run(mcp.get_tool(name))
+            return tool.fn(**kwargs)
+
+        def visible(self):
+            """The tool names FastMCP would list for the current caller."""
             import asyncio
 
-            tool = asyncio.run(mcp.get_tool(name))
-            return tool.fn(**kwargs)
+            async def names():
+                return {t.name for t in await mcp.list_tools()}
+
+            return asyncio.run(names())
 
     return Caller()
 
@@ -268,19 +281,20 @@ def test_schedule_requires_timezone_and_telegram_with_agent_readable_errors():
 # --- whoami ----------------------------------------------------------------------
 
 
-def test_whoami_reports_sub_even_without_a_record(tools, monkeypatch):
-    monkeypatch.setattr(users, "get_access_token", lambda: token("user_new", email="new@example.com"))
-    r = tools("whoami")
-    assert r["auth"] == "oauth access token" and r["sub"] == "user_new"
-    assert r["email_claim_present"] is True and r["claims"]["email"] == "new@example.com"
-    assert r["resolved_user"] is None and "no life-db account" in r["resolve_error"]
-
-
-def test_whoami_resolves_a_known_user_and_flags_missing_email(tools):
+def test_whoami_is_owner_only(tools, monkeypatch):
     add_user("a")
+    with pytest.raises(users.UserError, match="restricted to the account owner"):
+        tools.as_("user_a")("whoami")
+    monkeypatch.setattr(users, "get_access_token", lambda: token("user_new", email="new@example.com"))
+    with pytest.raises(users.UserError, match="no life-db account"):  # unresolved callers learn nothing more
+        tools("whoami")
+
+
+def test_whoami_for_an_owner_role_user_flags_missing_email(tools):
+    add_user("a", roles=["owner"])
     r = tools.as_("user_a")("whoami")
-    assert r["resolved_user"] == {"user_id": "a", "email": "a@example.com"}
-    assert r["email_claim_present"] is False and r["claim_names"] == ["sub"]
+    assert r["resolved_user"] == {"user_id": "a", "email": "a@example.com", "roles": ["owner"]}
+    assert r["auth"] == "oauth access token" and r["email_claim_present"] is False and r["claim_names"] == ["sub"]
 
 
 def test_whoami_static_token_is_the_owner(tools, monkeypatch):
@@ -406,8 +420,10 @@ def test_count_account_resources_counts_databases_plus_containers():
 def test_pick_shared_account_respects_ceiling():
     recs = [record("a"), record("b", cosmos_account="other", cosmos_endpoint="https://other")]
     assert provisioning.pick_shared_account(recs, {ACCOUNT: 10, "other": 10})["cosmos_account"] == ACCOUNT
-    assert provisioning.pick_shared_account(recs, {ACCOUNT: 300, "other": 10})["cosmos_account"] == "other"
-    assert provisioning.pick_shared_account(recs, {ACCOUNT: 300, "other": 301}) is None
+    assert provisioning.pick_shared_account(recs, {ACCOUNT: 250, "other": 10})["cosmos_account"] == "other"
+    assert provisioning.pick_shared_account(recs, {ACCOUNT: 246, "other": 10})["cosmos_account"] == ACCOUNT
+    assert provisioning.pick_shared_account(recs, {ACCOUNT: 247, "other": 10})["cosmos_account"] == "other"
+    assert provisioning.pick_shared_account(recs, {ACCOUNT: 250, "other": 251}) is None
 
 
 def test_system_containers_match_infra():
@@ -423,3 +439,328 @@ def test_owner_still_resolves_when_control_database_does_not_exist_yet():
     del fakes.STORE[(fakes.endpoint(ACCOUNT), "control", "users")]
     ctx = users.resolve_token(token(owner=True))
     assert ctx.user_id == "owner" and ctx.database == "owner-db"
+
+
+# --- owner role -----------------------------------------------------------------
+
+
+def test_roles_come_from_the_record_and_default_to_none():
+    assert not add_user("a").is_owner
+    assert add_user("b", roles=["owner"]).is_owner
+
+
+def test_pre_roles_owner_record_still_counts_as_owner():
+    # The record written before roles existed has the id 'owner' and no roles field.
+    assert users.context_from_record(record("owner")).is_owner
+    assert not users.context_from_record(record("someone")).is_owner
+
+
+def test_static_token_acts_as_whoever_holds_the_owner_role():
+    add_user("zz", roles=["owner"], database="the-real-db")
+    ctx = users.resolve_token(token(owner=True))
+    assert ctx.user_id == "zz" and ctx.database == "the-real-db"
+    assert users.resolve_token(None).user_id == "zz"  # local dev with no token too
+
+
+def test_queued_messages_for_the_legacy_owner_id_still_find_the_owner():
+    add_user("zz", roles=["owner"])
+    assert users.load_user("owner").user_id == "zz"
+
+
+ADMIN_TOOLS = {"list_users", "add_user", "disable_user", "enable_user", "delete_user", "whoami"}
+
+
+def test_admin_tools_are_listed_only_for_the_owner(tools):
+    add_user("a")
+    add_user("o", roles=["owner"])
+    assert not (ADMIN_TOOLS & tools.as_("user_a").visible())
+    assert ADMIN_TOOLS <= tools.as_("user_o").visible()
+    assert {"export_my_data", "list_my_exports", "get_profile"} <= tools.as_("user_a").visible()
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("whoami", {}),
+        ("list_users", {}),
+        ("add_user", {"email": "x@example.com"}),
+        ("disable_user", {"email": "x@example.com"}),
+        ("enable_user", {"email": "x@example.com"}),
+        ("delete_user", {"email": "x@example.com", "confirm_email": "x@example.com"}),
+    ],
+)
+def test_admin_tools_refuse_a_non_owner_even_when_called_directly(tools, name, args):
+    add_user("a")
+    with pytest.raises(users.UserError, match="restricted to the account owner"):
+        tools.as_("user_a")(name, **args)
+
+
+# --- user lifecycle (owner tools) -------------------------------------------------
+
+
+class FakeWorkOS:
+    def __init__(self):
+        self.calls = []
+        self.existing = {}
+
+    def __call__(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs.get("json") or kwargs.get("params")))
+        if method == "GET" and path == "/user_management/users":
+            email = kwargs["params"]["email"]
+            return {"data": [{"id": self.existing[email]}] if email in self.existing else []}
+        if method == "POST" and path == "/user_management/users":
+            return {"id": "user_new"}
+        if method == "GET" and path.endswith("/sessions"):
+            return {"data": [{"id": "s1"}, {"id": "s2"}]}
+        if method == "GET":
+            return {"last_sign_in_at": "2026-12-01T00:00:00Z"}
+        return {}
+
+    def did(self, method, path):
+        return [c for c in self.calls if c[0] == method and c[1] == path]
+
+
+@pytest.fixture
+def admin(monkeypatch):
+    from services import user_admin
+
+    workos = FakeWorkOS()
+    monkeypatch.setattr(user_admin, "_workos", workos)
+    provisioned, dropped = [], []
+    monkeypatch.setattr(provisioning, "provision_user", lambda rec: provisioned.append(rec["id"]))
+    monkeypatch.setattr(provisioning, "deprovision_user", lambda rec: dropped.append(rec["id"]))
+    monkeypatch.setattr(cosmos, "count_account_resources", lambda ctx: 40)
+    add_user("o", roles=["owner"])
+    return SimpleNamespace(workos=workos, provisioned=provisioned, dropped=dropped, mod=user_admin)
+
+
+def test_add_user_creates_a_verified_account_and_a_plain_record(tools, admin):
+    r = tools.as_("user_o")("add_user", email="  New@Example.com ")
+    assert r["email"] == "new@example.com" and r["status"] == "active" and r["roles"] == []
+    assert "new@example.com" in r["onboarding"] and "/mcp" in r["onboarding"]
+    assert admin.workos.did("POST", "/user_management/users")[0][2] == {"email": "new@example.com", "email_verified": True}
+    rec = users.get_record(r["user_id"])
+    assert rec["workos_user_id"] == "user_new" and rec["roles"] == [] and rec["database"] == f"u-{r['user_id']}"
+    assert admin.provisioned == [r["user_id"]]
+
+
+def test_add_user_can_send_an_invitation_instead(tools, admin):
+    r = tools.as_("user_o")("add_user", email="inv@example.com", send_invitation=True)
+    assert r["status"] == "invited" and users.get_record(r["user_id"])["workos_user_id"] is None
+    assert admin.workos.did("POST", "/user_management/invitations")
+
+
+def test_add_user_rejects_duplicates_and_bad_addresses(tools, admin):
+    tools.as_("user_o")
+    with pytest.raises(users.UserError, match="already exists"):
+        tools("add_user", email="O@example.com")
+    with pytest.raises(users.UserError, match="not a valid email"):
+        tools("add_user", email="nope")
+    assert not admin.workos.calls and not admin.provisioned
+
+
+@pytest.mark.parametrize("used,ok", [(246, True), (247, False), (400, False)])
+def test_add_user_stops_at_half_the_account_capacity(tools, admin, monkeypatch, used, ok):
+    monkeypatch.setattr(cosmos, "count_account_resources", lambda ctx: used)
+    tools.as_("user_o")
+    if ok:
+        tools("add_user", email="x@example.com")
+        return
+    with pytest.raises(users.UserError, match="no shared account has headroom") as e:
+        tools("add_user", email="x@example.com")
+    assert "250" in str(e.value) and f"{ACCOUNT}: {used}" in str(e.value)
+    assert not admin.workos.calls and not admin.provisioned  # nothing was created
+
+
+def test_a_failed_add_leaves_nothing_behind(tools, admin, monkeypatch):
+    def boom(rec):
+        raise RuntimeError("arm failed")
+
+    monkeypatch.setattr(provisioning, "provision_user", boom)
+    tools.as_("user_o")
+    with pytest.raises(RuntimeError):
+        tools("add_user", email="x@example.com")
+    assert admin.workos.did("DELETE", "/user_management/users/user_new")  # the WorkOS user it made
+    assert admin.dropped  # whatever was half-created
+    assert users.find_by_email("x@example.com") is None
+
+
+def test_an_existing_workos_user_is_reused_not_deleted_on_failure(tools, admin, monkeypatch):
+    admin.workos.existing["x@example.com"] = "user_old"
+    monkeypatch.setattr(provisioning, "provision_user", lambda rec: (_ for _ in ()).throw(RuntimeError("x")))
+    tools.as_("user_o")
+    with pytest.raises(RuntimeError):
+        tools("add_user", email="x@example.com")
+    assert not admin.workos.did("DELETE", "/user_management/users/user_old")
+
+
+def test_list_users_shows_status_but_not_private_profile_fields(tools, admin):
+    add_user("a")
+    rows = tools.as_("user_o")("list_users")
+    row = next(r for r in rows if r["email"] == "a@example.com")
+    assert row["status"] == "active" and row["roles"] == [] and row["last_sign_in"]
+    assert not {"telegram_chat_id", "timezone", "database", "blob_container"} & set(row)
+
+
+def test_disable_blocks_the_user_and_revokes_sessions_and_enable_reverses(tools, admin):
+    add_user("a")
+    r = tools.as_("user_o")("disable_user", email="a@example.com")
+    assert r["status"] == "disabled" and r["sessions_revoked"] == 2
+    assert len(admin.workos.did("POST", "/user_management/sessions/revoke")) == 2
+    with pytest.raises(users.UserError, match="disabled"):
+        users.resolve_token(token("user_a"))
+    assert tools.as_("user_o")("enable_user", email="a@example.com")["status"] == "active"
+    assert users.resolve_token(token("user_a")).user_id == "a"
+
+
+def test_the_owner_and_the_caller_are_protected(tools, admin):
+    add_user("o2", roles=["owner"])
+    tools.as_("user_o")
+    for name in ("disable_user", "delete_user"):
+        args = {"email": "o2@example.com"} | ({"confirm_email": "o2@example.com"} if name == "delete_user" else {})
+        with pytest.raises(users.UserError, match="owner account cannot"):
+            tools(name, **args)
+    assert users.get_record("o2")["status"] == "active"
+
+
+def test_delete_needs_a_disabled_account_and_the_typed_email(tools, admin):
+    add_user("a")
+    tools.as_("user_o")
+    with pytest.raises(users.UserError, match="repeat the user's email"):
+        tools("delete_user", email="a@example.com", confirm_email="wrong@example.com")
+    with pytest.raises(users.UserError, match="disable the user first"):
+        tools("delete_user", email="a@example.com", confirm_email="a@example.com")
+    assert users.get_record("a") and not admin.dropped
+    tools("disable_user", email="a@example.com")
+    r = tools("delete_user", email="a@example.com", confirm_email="A@example.com")
+    assert r["deleted"] == "a@example.com"
+    assert users.get_record("a") is None and admin.dropped == ["a"]
+    assert admin.workos.did("DELETE", "/user_management/users/user_a")
+
+
+def test_owner_tool_results_never_carry_data_links(tools, admin):
+    add_user("a")
+    tools.as_("user_o")
+    results = [
+        tools("list_users"),
+        tools("add_user", email="n@example.com"),
+        tools("disable_user", email="a@example.com"),
+        tools("enable_user", email="a@example.com"),
+    ]
+    assert "sig=" not in str(results) and "https://blob" not in str(results)
+
+
+# --- user-side export ---------------------------------------------------------------
+
+
+class FakeBlobContainer:
+    def __init__(self):
+        self.blobs: dict[str, bytes] = {}
+
+    def list_blobs(self, name_starts_with=None):
+        for name, data in sorted(self.blobs.items()):
+            if name_starts_with is None or name.startswith(name_starts_with):
+                yield SimpleNamespace(name=name, size=len(data), last_modified=datetime(2026, 1, 1, tzinfo=timezone.utc))
+
+    def upload_blob(self, name, data, overwrite=False, content_settings=None):
+        assert overwrite is False and name not in self.blobs
+        self.blobs[name] = data.read()
+
+    def delete_blob(self, name):
+        del self.blobs[name]
+
+
+@pytest.fixture
+def blobs(monkeypatch):
+    container = FakeBlobContainer()
+    seen = {}
+    monkeypatch.setattr(storage, "_get_container_client", lambda user: seen.setdefault(user.user_id, container))
+
+    def fake_sas(container_name, blob_name, permission, minutes, content_disposition=None):
+        return f"https://blob/{container_name}/{blob_name}?sig=x", datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+    monkeypatch.setattr(storage, "sas_url", fake_sas)
+    return container
+
+
+def _read_zip(data: bytes):
+    import io
+    import json
+    import zipfile
+
+    z = zipfile.ZipFile(io.BytesIO(data))
+    return z, json.loads(z.read("manifest.json"))
+
+
+def test_export_zips_the_callers_own_documents_into_their_own_container(tools, blobs):
+    add_user("a")
+    add_user("b")
+    ep = fakes.endpoint(ACCOUNT)
+    fakes.STORE[(ep, "u-a", "tasks")] = {
+        "t1": {"id": "t1", "title": "mine", "_rid": "r", "_etag": "e", "_ts": 1, "attachments": [{"blob_name": "tasks/t1/x"}]}
+    }
+    fakes.STORE[(ep, "u-a", "_search_index")] = {"v": {"id": "v", "vector": [0.1]}}
+    fakes.STORE[(ep, "u-b", "tasks")] = {"t9": {"id": "t9", "title": "someone else's"}}
+    blobs.blobs["tasks/t1/x"] = b"file"
+
+    r = tools.as_("user_a")("export_my_data")
+
+    assert r["name"].startswith("_exports/") and r["name"].endswith(".zip")
+    assert r["url"].startswith("https://blob/u-a/_exports/") and r["documents"]["tasks"] == 1
+    z, manifest = _read_zip(blobs.blobs[r["name"]])
+    assert "someone else's" not in z.read("data/tasks.jsonl").decode()
+    assert "data/_search_index.jsonl" not in z.namelist()
+    line = z.read("data/tasks.jsonl").decode()
+    assert "mine" in line and "_etag" not in line and "_rid" not in line
+    assert [a["blob_name"] for a in manifest["attachments"]] == ["tasks/t1/x"]  # listed, not copied
+    assert "file" not in "".join(z.read(n).decode(errors="ignore") for n in z.namelist() if n.startswith("data/"))
+
+
+def test_export_keeps_only_the_newest_five(tools, blobs):
+    add_user("a")
+    for i in range(1, 8):
+        blobs.blobs[f"_exports/2020010{i}T000000Z.zip"] = b"old"
+    tools.as_("user_a")("export_my_data")
+    names = [n for n in blobs.blobs if n.startswith("_exports/")]
+    assert len(names) == 5 and "_exports/20200101T000000Z.zip" not in names
+
+
+def test_list_my_exports_gives_fresh_links_newest_first(tools, blobs):
+    add_user("a")
+    blobs.blobs["_exports/20200101T000000Z.zip"] = b"1"
+    blobs.blobs["_exports/20200202T000000Z.zip"] = b"22"
+    rows = tools.as_("user_a")("list_my_exports")
+    assert [r["name"] for r in rows] == ["_exports/20200202T000000Z.zip", "_exports/20200101T000000Z.zip"]
+    assert all(r["url"].startswith("https://blob/u-a/") for r in rows)
+
+
+def test_export_tools_take_no_target_user(tools):
+    import asyncio
+
+    for name in ("export_my_data", "list_my_exports"):
+        tool = asyncio.run(tools_mcp_tool(tools, name))
+        assert tool.parameters.get("properties", {}) == {}
+
+
+async def tools_mcp_tool(tools, name):
+    from unittest.mock import patch
+
+    from tools import export
+
+    from fastmcp import FastMCP
+
+    m = FastMCP("x")
+    export.register(m)
+    with patch("fastmcp.server.server._get_auth_context", return_value=(True, None)):
+        return await m.get_tool(name)
+
+
+def test_provision_user_creates_the_database_system_containers_and_blob_container(monkeypatch):
+    made = []
+    monkeypatch.setattr(storage, "ensure_container", lambda name: made.append(name))
+    provisioning.provision_user(record("newbie"))
+    assert fakes.ARM_CALLS[0] == "create-db:u-newbie"
+    assert sorted(c for c in fakes.ARM_CALLS if c.startswith("create:")) == [
+        "create:_notifications", "create:_schemas", "create:_search_index",
+    ]
+    assert made == ["u-newbie"]

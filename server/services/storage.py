@@ -14,7 +14,7 @@ from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobSasPermissions, ContentSettings, BlobServiceClient, generate_blob_sas
 
 from services import cosmos as cosmos_service
-from services.users import OWNER_ID, UserContext
+from services.users import UserContext
 
 # Longest a download link may live, whatever the caller asks for.
 MAX_DOWNLOAD_MINUTES = 60
@@ -47,7 +47,7 @@ def _get_container_client(user: UserContext):
         if not container.exists():
             # Only the owner's legacy container may be created lazily (fresh local/Azurite
             # setups); every other user's container comes from provision_user.
-            if user.user_id != OWNER_ID:
+            if not user.is_owner:
                 raise ValueError("storage for this account has not been provisioned")
             container.create_container()
         _ready_containers.add(name)

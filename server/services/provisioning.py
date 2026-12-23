@@ -18,6 +18,7 @@ import os
 import subprocess
 import uuid
 
+from azure.core.exceptions import ResourceNotFoundError
 from azure.mgmt.cosmosdb.models import (
     CompositePath,
     CompositePathSortOrder,
@@ -39,10 +40,12 @@ from services import storage as storage_service
 from services import users as users_service
 from services.users import UserContext
 
-# A new shared user goes to an account below this many databases+containers;
-# when none qualifies a new shared account is created. The hard cap is 500 and
-# create_collection refuses at 450, so existing users keep room to grow.
-PLACEMENT_CEILING = 300
+# A new shared user is admitted only if the account stays at or below this many
+# databases+containers once their own are counted. That is 50% of the 500 hard
+# cap (create_collection refuses at 450), so existing users keep room to grow.
+PLACEMENT_CEILING = 250
+# A new user costs one database plus the three system containers before any collections.
+NEW_USER_RESOURCES = 4
 EMBEDDING_DIMENSIONS = 1536
 
 
@@ -110,35 +113,47 @@ def provision_user(record: dict) -> UserContext:
         database,
         SqlDatabaseCreateUpdateParameters(resource=SqlDatabaseResource(id=database), options={}),
     ).result()
-    for container in _system_containers():
-        mgmt.sql_resources.begin_create_update_sql_container(
-            rg, account, database, container.resource.id, container
-        ).result()
+    # Each ARM call takes ~30s; the containers do not depend on each other, so start them
+    # together and wait for all (a user's creation is then ~1 database wait + 1 container wait).
+    pollers = [
+        mgmt.sql_resources.begin_create_update_sql_container(rg, account, database, c.resource.id, c)
+        for c in _system_containers()
+    ]
+    for poller in pollers:
+        poller.result()
     storage_service.ensure_container(user.blob_container)
     return user
 
 
 def deprovision_user(record: dict) -> None:
-    """Drop the user's database and blob container. Callers export first."""
+    """Drop the user's database and blob container. Idempotent: whatever is already gone is skipped,
+    so a delete that failed halfway can be run again."""
     user = users_service.context_from_record(record)
     mgmt = cosmos_service.get_mgmt_client(user)
-    mgmt.sql_resources.begin_delete_sql_database(
-        user.cosmos_resource_group, user.cosmos_account, user.database
-    ).result()
-    storage_service._get_service_client().get_container_client(user.blob_container).delete_container()
+    try:
+        mgmt.sql_resources.begin_delete_sql_database(
+            user.cosmos_resource_group, user.cosmos_account, user.database
+        ).result()
+    except ResourceNotFoundError:
+        pass
+    try:
+        storage_service._get_service_client().get_container_client(user.blob_container).delete_container()
+    except ResourceNotFoundError:
+        pass
 
 
 # --- placement ---------------------------------------------------------------
 
 
 def pick_shared_account(records: list[dict], used_by_account: dict[str, int]) -> dict | None:
-    """The first existing shared account below PLACEMENT_CEILING, as record-shaped placement fields."""
+    """The first existing shared account that stays within PLACEMENT_CEILING after adding
+    one more user, as record-shaped placement fields."""
     seen: dict[str, dict] = {}
     for r in records:
         if r.get("tier", "shared") == "shared":
             seen.setdefault(r["cosmos_account"], r)
     for account, r in seen.items():
-        if used_by_account.get(account, 0) < PLACEMENT_CEILING:
+        if used_by_account.get(account, 0) + NEW_USER_RESOURCES <= PLACEMENT_CEILING:
             return {
                 "cosmos_endpoint": r["cosmos_endpoint"],
                 "cosmos_account": account,

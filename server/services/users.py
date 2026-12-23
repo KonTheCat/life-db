@@ -25,7 +25,11 @@ from typing import Any
 from azure.cosmos import exceptions as cosmos_exceptions
 from fastmcp.server.dependencies import get_access_token
 
-OWNER_ID = "owner"
+# Record id the single-user deployment used before roles existed. It survives as the
+# synthetic id of the environment-built context and as an alias for queued Service Bus
+# messages; who the owner *is* is decided by the "owner" role, not by this id.
+LEGACY_OWNER_ID = "owner"
+ROLE_OWNER = "owner"
 CONTROL_CONTAINER = "users"
 CACHE_SECONDS = 60
 
@@ -51,7 +55,12 @@ class UserContext:
     telegram_chat_id: str | None = None
     tier: str = "shared"
     status: str = STATUS_ACTIVE
+    roles: tuple[str, ...] = ()
     subscription_id: str | None = field(default=None, compare=False)
+
+    @property
+    def is_owner(self) -> bool:
+        return ROLE_OWNER in self.roles
 
     @property
     def account_key(self) -> tuple[str, str, str]:
@@ -72,7 +81,8 @@ def _control_database_name() -> str:
 def owner_from_env() -> UserContext:
     """The owner as described by the single-user environment variables."""
     return UserContext(
-        user_id=OWNER_ID,
+        user_id=LEGACY_OWNER_ID,
+        roles=(ROLE_OWNER,),
         cosmos_endpoint=os.environ["COSMOS_ENDPOINT"],
         cosmos_account=os.environ.get("COSMOS_ACCOUNT_NAME", ""),
         cosmos_resource_group=os.environ.get("COSMOS_RESOURCE_GROUP", ""),
@@ -84,10 +94,18 @@ def owner_from_env() -> UserContext:
     )
 
 
+def _roles_of(record: dict) -> tuple[str, ...]:
+    if "roles" in record:
+        return tuple(record["roles"] or ())
+    # A record written before roles existed: only the original owner record was ever made that way.
+    return (ROLE_OWNER,) if record.get("id") == LEGACY_OWNER_ID else ()
+
+
 def context_from_record(record: dict) -> UserContext:
     env_sub = os.environ.get("COSMOS_SUBSCRIPTION_ID")
     return UserContext(
         user_id=record["id"],
+        roles=_roles_of(record),
         email=record.get("email"),
         cosmos_endpoint=record["cosmos_endpoint"],
         cosmos_account=record["cosmos_account"],
@@ -137,6 +155,17 @@ def find_by_email(email: str) -> dict | None:
     return _query_one(
         "SELECT * FROM c WHERE LOWER(c.email) = @v", [{"name": "@v", "value": email.lower()}]
     )
+
+
+def find_owner_record() -> dict | None:
+    """The record holding the owner role (the legacy `owner` id counts until it is re-keyed)."""
+    try:
+        record = _query_one(
+            "SELECT * FROM c WHERE ARRAY_CONTAINS(c.roles, @v)", [{"name": "@v", "value": ROLE_OWNER}]
+        )
+        return record or get_record(LEGACY_OWNER_ID)
+    except cosmos_exceptions.CosmosResourceNotFoundError:
+        return None  # the control database or container is not created yet
 
 
 def find_by_link_hash(code_hash: str) -> dict | None:
@@ -208,15 +237,27 @@ def load_user(user_id: str) -> UserContext:
     """Resolve a user by internal id (used by the dispatcher and the admin script)."""
     if control_plane_enabled():
         record = get_record(user_id)
+        if record is None and user_id == LEGACY_OWNER_ID:
+            # Reminders queued before the owner record was re-keyed still say "owner".
+            record = find_owner_record()
         if record is not None:
             return _require_active(context_from_record(record))
-    if user_id == OWNER_ID:
+    if user_id == LEGACY_OWNER_ID:
         return owner_from_env()
     raise UserError(f"unknown user '{user_id}'")
 
 
+def _load_owner() -> UserContext:
+    if control_plane_enabled():
+        record = find_owner_record()
+        if record is not None:
+            return _require_active(context_from_record(record))
+    return owner_from_env()
+
+
 def resolve_owner() -> UserContext:
-    return _cached(OWNER_ID, lambda: load_user(OWNER_ID))
+    """The user the static token acts as: whoever holds the owner role."""
+    return _cached("role:owner", _load_owner)
 
 
 def _resolve_workos_user(sub: str, email: str | None) -> UserContext:
@@ -243,7 +284,9 @@ def resolve_token(token) -> UserContext:
     owner. A static-token caller is the owner. A JWT resolves by its `sub`.
     """
     if token is None:
-        dev_user = os.environ.get("LIFEDB_DEV_USER") or OWNER_ID
+        dev_user = os.environ.get("LIFEDB_DEV_USER")
+        if not dev_user:
+            return resolve_owner()
         return _cached(f"dev:{dev_user}", lambda: load_user(dev_user))
     claims = getattr(token, "claims", None) or {}
     if claims.get("lifedb_owner"):
@@ -258,6 +301,28 @@ def resolve_token(token) -> UserContext:
 
 def current_user() -> UserContext:
     return resolve_token(get_access_token())
+
+
+def require_owner(ctx: UserContext | None = None) -> UserContext:
+    """The caller's context, or a readable error unless they hold the owner role."""
+    ctx = ctx or current_user()
+    if not ctx.is_owner:
+        raise UserError("this action is restricted to the account owner")
+    return ctx
+
+
+async def owner_only_check(_auth_context) -> bool:
+    """FastMCP component auth check: show and allow a tool only to the owner.
+
+    Reads the role from the control-plane record (not the token), so revoking it
+    takes effect within the cache window. Anyone who cannot be resolved is denied.
+    """
+    import asyncio
+
+    try:
+        return (await asyncio.to_thread(current_user)).is_owner
+    except Exception:  # noqa: BLE001 - an unresolved caller is simply not the owner
+        return False
 
 
 def with_profile(ctx: UserContext, **changes) -> UserContext:

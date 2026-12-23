@@ -27,7 +27,8 @@ _ECHOED_CLAIMS = ("sub", "email", "email_verified", "iss", "aud", "sid", "exp", 
 
 
 def _whoami() -> dict:
-    """What the server sees for this request, without needing a control-plane record."""
+    """What the server sees for this request (owner only)."""
+    user = users_service.require_owner()
     token = users_service.get_access_token()
     if token is None:
         auth = "none (stdio or local dev)"
@@ -42,20 +43,15 @@ def _whoami() -> dict:
         "claims": {k: claims[k] for k in _ECHOED_CLAIMS if k in claims},
         "claim_names": sorted(claims),
     }
-    try:
-        user = current_user()
-        result["resolved_user"] = {"user_id": user.user_id, "email": user.email}
-    except Exception as e:  # noqa: BLE001 - report why, e.g. not invited yet
-        result["resolved_user"] = None
-        result["resolve_error"] = str(e)
+    result["resolved_user"] = {"user_id": user.user_id, "email": user.email, "roles": list(user.roles)}
     return result
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool
+    @mcp.tool(auth=users_service.owner_only_check)
     def whoami() -> dict:
-        """Who the server thinks is calling: the token's stable user id (`sub`), which claims it
-        carries, and which life-db account it maps to. For diagnosing sign-in problems."""
+        """Owner-only diagnostics: the token's stable user id (`sub`), which claims it carries,
+        and which life-db account it maps to."""
         return _whoami()
 
     @mcp.tool

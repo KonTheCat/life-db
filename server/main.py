@@ -60,8 +60,10 @@ def ping(message: str = "pong") -> str:
 
 
 from tools import (  # noqa: E402  (after load_dotenv, before tool registration)
+    admin,
     attachments,
     documents,
+    export,
     notifications,
     profile,
     schema,
@@ -74,6 +76,8 @@ documents.register(mcp)
 search.register(mcp)
 notifications.register(mcp)
 profile.register(mcp)
+export.register(mcp)
+admin.register(mcp)
 attachments.register(mcp)
 time_tool.register(mcp)
 

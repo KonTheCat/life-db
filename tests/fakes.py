@@ -80,7 +80,10 @@ class FakeContainer:
             for clause in m.group(1).split(" AND "):
                 lm = re.match(r"LOWER\(c\.([\w.]+)\) = (@\w+)", clause.strip())
                 em = re.match(r"c\.([\w.]+) = (@\w+)", clause.strip())
-                if lm:
+                am = re.match(r"ARRAY_CONTAINS\(c\.([\w.]+), (@\w+)\)", clause.strip())
+                if am:
+                    docs = [d for d in docs if params[am.group(2)] in (_get_path(d, am.group(1)) or [])]
+                elif lm:
                     docs = [d for d in docs if str(_get_path(d, lm.group(1)) or "").lower() == params[lm.group(2)]]
                 elif em:
                     docs = [d for d in docs if _get_path(d, em.group(1)) == params[em.group(2)]]
@@ -121,6 +124,9 @@ class _Poller:
 class FakeSqlResources:
     def __init__(self):
         self.extra_databases: dict[tuple[str, str], int] = {}
+
+    def begin_create_update_sql_database(self, rg, account, database, params):
+        return _Poller(lambda: ARM_CALLS.append(f"create-db:{database}"))
 
     def begin_create_update_sql_container(self, rg, account, database, name, params):
         def run():
