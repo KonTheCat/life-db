@@ -38,8 +38,7 @@ def get_embedding(text: str) -> list[float]:
     api_version = os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21")
     url = f"{endpoint}/openai/deployments/{deployment}/embeddings?api-version={api_version}"
 
-    api_key = os.environ.get("AZURE_OPENAI_KEY")
-    headers = {"api-key": api_key} if api_key else {"Authorization": f"Bearer {_get_token_provider()()}"}
+    headers = {"Authorization": f"Bearer {_get_token_provider()()}"}
 
     response = httpx.post(url, headers=headers, json={"input": text}, timeout=30.0)
     response.raise_for_status()

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
@@ -16,29 +17,31 @@ load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 
-_TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio")
+from services import keyvault  # noqa: E402
 
-_auth = None
-if _TRANSPORT != "stdio":
-    from services import keyvault
+keyvault.bootstrap_env(
+    {
+        "TELEGRAM_BOT_TOKEN": "telegram-bot-token",
+        "TELEGRAM_WEBHOOK_SECRET": "telegram-webhook-secret",
+    }
+)
 
-    keyvault.bootstrap_env(
-        {
-            "TELEGRAM_BOT_TOKEN": "telegram-bot-token",
-            "MCP_BEARER_TOKEN": "mcp-bearer-token",
-            "TELEGRAM_WEBHOOK_SECRET": "telegram-webhook-secret",
-        }
-    )
-
-    from services.auth import get_auth_provider
-
-    _auth = get_auth_provider()
+from services.auth import get_auth_provider  # noqa: E402
+from services.telegram_link import RateLimiter  # noqa: E402
 
 logger = logging.getLogger("personal_db.calls")
 
+# Calls per minute one user may make. Everything shares one Cosmos account, one embeddings
+# deployment and one queue, so a runaway client must not be able to starve the others.
+CALLS_PER_MINUTE = 120
+
 
 class UserLoggingMiddleware(Middleware):
-    """Log the user id and tool name of every call -- never the content."""
+    """Log the user id and tool name of every call (never the content) and rate-limit per user."""
+
+    def __init__(self, calls_per_minute: int = CALLS_PER_MINUTE):
+        self._limit = calls_per_minute
+        self._limiters: dict[str, RateLimiter] = {}
 
     async def on_call_tool(self, context, call_next):
         from services import users
@@ -46,14 +49,16 @@ class UserLoggingMiddleware(Middleware):
         try:
             user_id = (await asyncio.to_thread(users.current_user)).user_id
         except Exception as e:  # noqa: BLE001 - the tool itself reports this to the caller
-            user_id = f"unresolved ({type(e).__name__})"
             logger.warning("call with unresolved user: tool=%s reason=%s", context.message.name, e)
         else:
             logger.info("call user=%s tool=%s", user_id, context.message.name)
+            limiter = self._limiters.setdefault(user_id, RateLimiter(self._limit, 60))
+            if not limiter.allow():
+                raise ToolError(f"rate limit of {self._limit} calls per minute reached; wait a moment and retry")
         return await call_next(context)
 
 
-mcp = FastMCP("LifeDB", auth=_auth, middleware=[UserLoggingMiddleware()])
+mcp = FastMCP("LifeDB", auth=get_auth_provider(), middleware=[UserLoggingMiddleware()], mask_error_details=True)
 
 
 @mcp.tool
@@ -73,16 +78,11 @@ from tools import (  # noqa: E402  (after load_dotenv, before tool registration)
     search,
     time_tool,
 )
+from tools.registrar import ToolRegistrar  # noqa: E402
 
-schema.register(mcp)
-documents.register(mcp)
-search.register(mcp)
-notifications.register(mcp)
-profile.register(mcp)
-export.register(mcp)
-admin.register(mcp)
-attachments.register(mcp)
-time_tool.register(mcp)
+_registrar = ToolRegistrar(mcp)
+for _module in (schema, documents, search, notifications, profile, export, admin, attachments, time_tool):
+    _module.register(_registrar)
 
 
 _STATIC_DIR = Path(__file__).parent / "static"
@@ -163,14 +163,11 @@ async def telegram_webhook(request: Request) -> JSONResponse:
 
 
 def main() -> None:
-    if _TRANSPORT == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        mcp.run(
-            transport="http",
-            host=os.environ.get("MCP_HOST", "0.0.0.0"),
-            port=int(os.environ.get("MCP_PORT", "8000")),
-        )
+    mcp.run(
+        transport="http",
+        host=os.environ.get("MCP_HOST", "0.0.0.0"),
+        port=int(os.environ.get("MCP_PORT", "8000")),
+    )
 
 
 if __name__ == "__main__":

@@ -8,11 +8,6 @@ from services import users as users_service
 from services.users import current_user
 
 
-def _require_control_plane() -> None:
-    if not users_service.control_plane_enabled():
-        raise ValueError("profiles are stored in the control plane, which is not configured on this server")
-
-
 def _profile() -> dict:
     user = current_user()
     return {
@@ -31,11 +26,11 @@ def _whoami() -> dict:
     user = users_service.require_owner()
     token = users_service.get_access_token()
     if token is None:
-        auth = "none (stdio or local dev)"
+        auth = "none"
         claims: dict = {}
     else:
         claims = getattr(token, "claims", None) or {}
-        auth = "static token (owner)" if claims.get("lifedb_owner") else "oauth access token"
+        auth = "oauth access token"
     result: dict = {
         "auth": auth,
         "sub": claims.get("sub"),
@@ -67,21 +62,17 @@ def register(mcp: FastMCP) -> None:
         ask them only if you have none.
         """
         user = current_user()
-        _require_control_plane()
         changes: dict = {}
         if timezone is not None:
             try:
                 ZoneInfo(timezone)
-            except (ZoneInfoNotFoundError, ValueError):
+            except (ZoneInfoNotFoundError, ValueError, OSError):
                 raise ValueError(f"'{timezone}' is not an IANA timezone name (e.g. 'Europe/Berlin')")
             changes["timezone"] = timezone
         if unlink_telegram:
             changes["telegram_chat_id"] = None
         if not changes:
             raise ValueError("nothing to update: pass timezone and/or unlink_telegram=True")
-        # The owner may not have a control-plane record yet; create it from the env values.
-        if users_service.get_record(user.user_id) is None:
-            raise ValueError("this account has no profile record yet; ask the administrator to run 'users seed-owner'")
         users_service.update_record(user.user_id, **changes)
         return _profile()
 
@@ -93,12 +84,9 @@ def register(mcp: FastMCP) -> None:
         open the link and press Start in Telegram; the bot confirms when it is linked.
         """
         user = current_user()
-        _require_control_plane()
         bot = os.environ.get("TELEGRAM_BOT_USERNAME")
         if not bot:
             raise ValueError("the Telegram bot username is not configured on this server")
-        if users_service.get_record(user.user_id) is None:
-            raise ValueError("this account has no profile record yet; ask the administrator to run 'users seed-owner'")
         code, expires = telegram_link.issue_code(user.user_id)
         return {
             "code": code,

@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from functools import lru_cache
 from typing import Any
@@ -32,6 +33,45 @@ SYSTEM_CONTAINER_NAMES = {"_schemas", "_notifications", "_search_index"}
 
 def is_protected_collection_name(name: str) -> bool:
     return name in SYSTEM_CONTAINER_NAMES or name.startswith("_")
+
+
+# Names and ids end up inside Cosmos and ARM URLs. The SDKs leave "/" unquoted and the HTTP
+# stack collapses "../", so an unchecked string can address another user's database (the app's
+# identity can reach every database on the account). Everything a caller supplies that becomes
+# part of a path is checked here, once, before it is used.
+_COLLECTION_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,62}$")
+_DOC_ID_FORBIDDEN = re.compile(r"[/\\?#%\x00-\x1f\x7f]")
+_ATTACHMENT_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+MAX_DOC_ID_LENGTH = 255
+
+
+def validate_collection_name(name: str) -> str:
+    if not isinstance(name, str) or not _COLLECTION_NAME.fullmatch(name):
+        raise ValueError(
+            "a collection name starts with a letter and has at most 63 letters, digits, '_' or '-'"
+        )
+    return name
+
+
+def validate_doc_id(doc_id: str) -> str:
+    if (
+        not isinstance(doc_id, str)
+        or not doc_id
+        or len(doc_id) > MAX_DOC_ID_LENGTH
+        or _DOC_ID_FORBIDDEN.search(doc_id)
+        or not doc_id.strip(".")
+    ):
+        raise ValueError(
+            f"a document id is 1-{MAX_DOC_ID_LENGTH} characters, without / \\ ? # % or control "
+            "characters, and not only dots"
+        )
+    return doc_id
+
+
+def validate_attachment_id(attachment_id: str) -> str:
+    if not isinstance(attachment_id, str) or not _ATTACHMENT_ID.fullmatch(attachment_id):
+        raise ValueError("an attachment id has 1-64 letters, digits or '-'")
+    return attachment_id
 
 ALLOWED_FIELD_TYPES: dict[str, Any] = {
     "string": str,
@@ -101,15 +141,13 @@ _clients_lock = threading.Lock()
 def get_client(endpoint: str | None = None) -> CosmosClient:
     """One client per Cosmos account endpoint, so tools never know which account they are on.
 
-    Prefer AAD auth (DefaultAzureCredential, e.g. `az login`) over a raw key.
-    Set COSMOS_KEY only if data-plane RBAC isn't set up for your identity; it
-    applies to the owner's account only.
+    Always AAD (DefaultAzureCredential: the managed identity in Azure, `az login` for
+    the admin script); there is no key-based fallback.
     """
     endpoint = endpoint or os.environ["COSMOS_ENDPOINT"]
     with _clients_lock:
         if endpoint not in _clients:
-            key = os.environ.get("COSMOS_KEY") if endpoint == os.environ.get("COSMOS_ENDPOINT") else None
-            _clients[endpoint] = CosmosClient(endpoint, credential=key if key else DefaultAzureCredential())
+            _clients[endpoint] = CosmosClient(endpoint, credential=DefaultAzureCredential())
         return _clients[endpoint]
 
 
@@ -166,10 +204,14 @@ def get_schema_doc(user: UserContext, collection: str) -> dict:
     """
     if is_protected_collection_name(collection):
         raise ValueError(f"'{collection}' is a reserved system name, not a collection")
+    validate_collection_name(collection)
     try:
-        return get_schemas_container(user).read_item(item=collection, partition_key=collection)
+        doc = get_schemas_container(user).read_item(item=collection, partition_key=collection)
     except exceptions.CosmosResourceNotFoundError:
         raise ValueError(f"no schema for collection '{collection}' -- call create_collection first")
+    if doc.get("collectionName") != collection:  # whatever came back is not this collection's schema
+        raise ValueError(f"no schema for collection '{collection}' -- call create_collection first")
+    return doc
 
 
 def count_account_resources(user: UserContext) -> int:
@@ -194,6 +236,7 @@ def ensure_capacity(user: UserContext) -> None:
 def get_or_create_collection_container(user: UserContext, collection_name: str) -> ContainerProxy:
     if is_protected_collection_name(collection_name):
         raise ValueError(f"'{collection_name}' is a reserved system name, not a collection")
+    validate_collection_name(collection_name)
     key = (user.cosmos_endpoint, user.database, collection_name)
     if key in _container_cache:
         return _container_cache[key]
@@ -224,6 +267,7 @@ def delete_collection_container(user: UserContext, collection_name: str) -> None
     """Structural delete -> ARM, same reason as creation (see get_or_create_collection_container)."""
     if is_protected_collection_name(collection_name):
         raise ValueError(f"'{collection_name}' is a reserved system name and cannot be deleted")
+    validate_collection_name(collection_name)
     get_mgmt_client(user).sql_resources.begin_delete_sql_container(
         user.cosmos_resource_group,
         user.cosmos_account,

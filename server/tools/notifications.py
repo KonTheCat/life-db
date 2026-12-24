@@ -17,8 +17,10 @@ def register(mcp: FastMCP) -> None:
 
         due_at: ISO 8601 UTC timestamp — the notification fires within
                 roughly a minute of due_at (Service Bus scheduled delivery).
+                May be at most 100 years in the future.
                 For a relative time ("in 20 minutes", "tomorrow at 9am"),
                 call get_current_time first rather than estimating now().
+        message: the text to send, 1-4000 characters.
         item_ref: optional {"collection": ..., "docId": ...} linking this
                   reminder to a document elsewhere in the database.
         """

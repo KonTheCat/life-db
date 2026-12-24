@@ -24,6 +24,9 @@ COSMOS_ENDPOINT=$(az cosmosdb show --name "$COSMOS_ACCOUNT" --resource-group "$R
 STORAGE_URL=$(az storage account show --name "$STORAGE_ACCOUNT" --resource-group "$RESOURCE_GROUP" --query primaryEndpoints.blob -o tsv)
 OPENAI_ENDPOINT=$(az cognitiveservices account show --name "$AZURE_OPENAI_ACCOUNT" --resource-group "$RESOURCE_GROUP" --query properties.endpoint -o tsv)
 
+: "${AUTHKIT_DOMAIN:?set AUTHKIT_DOMAIN (the AuthKit domain; sign-in is OAuth only)}"
+: "${MCP_BASE_URL:?set MCP_BASE_URL (the public https URL of this server)}"
+
 echo "== Web App: $WEB_APP -- assigning identity + ACR pull creds =="
 az webapp identity assign \
   --name "$WEB_APP" --resource-group "$WEB_APP_RESOURCE_GROUP" \
@@ -47,12 +50,10 @@ az webapp config appsettings set \
   --name "$WEB_APP" --resource-group "$WEB_APP_RESOURCE_GROUP" \
   --settings \
   "WEBSITES_PORT=8000" \
-  "MCP_TRANSPORT=http" \
   "MCP_PORT=8000" \
   "AZURE_CLIENT_ID=$IDENTITY_CLIENT_ID" \
   "AZURE_KEY_VAULT_URL=$KEY_VAULT_URL" \
   "COSMOS_ENDPOINT=$COSMOS_ENDPOINT" \
-  "COSMOS_DATABASE_NAME=$COSMOS_DATABASE" \
   "COSMOS_SUBSCRIPTION_ID=$SUBSCRIPTION_ID" \
   "COSMOS_RESOURCE_GROUP=$RESOURCE_GROUP" \
   "COSMOS_ACCOUNT_NAME=$COSMOS_ACCOUNT" \
@@ -62,7 +63,6 @@ az webapp config appsettings set \
   "SERVICE_BUS_NAMESPACE=$SERVICE_BUS_NAMESPACE.servicebus.windows.net" \
   "SERVICE_BUS_QUEUE_NAME=$SERVICE_BUS_QUEUE" \
   "CONTROL_DATABASE_NAME=$CONTROL_DATABASE" \
-  "AUTH_MODE=$AUTH_MODE" \
   "AUTHKIT_DOMAIN=$AUTHKIT_DOMAIN" \
   "MCP_BASE_URL=$MCP_BASE_URL" \
   "TELEGRAM_BOT_USERNAME=$TELEGRAM_BOT_USERNAME" \

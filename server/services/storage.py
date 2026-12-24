@@ -19,13 +19,11 @@ from services.users import UserContext
 
 # Longest a download link may live, whatever the caller asks for.
 MAX_DOWNLOAD_MINUTES = 60
+MAX_DOWNLOAD_URLS = 50
 
 
 @lru_cache(maxsize=1)
 def _get_service_client() -> BlobServiceClient:
-    conn_str = os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
-    if conn_str:
-        return BlobServiceClient.from_connection_string(conn_str)
     return BlobServiceClient(os.environ["AZURE_STORAGE_ACCOUNT_URL"], credential=DefaultAzureCredential())
 
 
@@ -33,8 +31,7 @@ _ready_containers: set[str] = set()
 
 
 def ensure_container(name: str) -> None:
-    """Create a blob container if missing. provision_user calls this; request paths only
-    do it for the owner's pre-existing container (see _get_container_client)."""
+    """Create a blob container if missing. Only provision_user calls this."""
     container = _get_service_client().get_container_client(name)
     if not container.exists():
         container.create_container()
@@ -46,11 +43,7 @@ def _get_container_client(user: UserContext):
     container = _get_service_client().get_container_client(name)
     if name not in _ready_containers:
         if not container.exists():
-            # Only the owner's legacy container may be created lazily (fresh local/Azurite
-            # setups); every other user's container comes from provision_user.
-            if not user.is_owner:
-                raise ValueError("storage for this account has not been provisioned")
-            container.create_container()
+            raise ValueError("storage for this account has not been provisioned")
         _ready_containers.add(name)
     return container
 
@@ -113,14 +106,9 @@ def sas_url(
     if content_disposition:
         kwargs["content_disposition"] = content_disposition
 
-    account_key = getattr(getattr(service_client, "credential", None), "account_key", None)
-    if account_key:
-        # Local/Azurite path: shared-key SAS (Azurite doesn't support user-delegation SAS).
-        kwargs["account_key"] = account_key
-    else:
-        # Production path (plan §6/§8): user-delegation SAS via the managed
-        # identity's AAD token -- no long-lived account key involved.
-        kwargs["user_delegation_key"] = _get_delegation_key(service_client, expiry)
+    # User-delegation SAS via the managed identity's AAD token: no account key is involved
+    # anywhere, so there is no key that could sign a link for any user's container.
+    kwargs["user_delegation_key"] = _get_delegation_key(service_client, expiry)
 
     sas = generate_blob_sas(**kwargs)
     # The signature covers the raw blob name; the URL path must be percent-encoded so a
@@ -128,18 +116,20 @@ def sas_url(
     return f"{service_client.url.rstrip('/')}/{container_name}/{quote(blob_name, safe='/')}?{sas}", expiry
 
 
-def _doc_container(user: UserContext, collection: str):
+def _doc_container(user: UserContext, collection: str, doc_id: str | None = None):
     """The collection's container, after checking the collection really exists.
 
     Rejects reserved names and unregistered names before anything is created,
     exactly as the document tools do.
     """
     cosmos_service.get_schema_doc(user, collection)
+    if doc_id is not None:
+        cosmos_service.validate_doc_id(doc_id)
     return cosmos_service.get_or_create_collection_container(user, collection)
 
 
 def _get_doc(user: UserContext, collection: str, doc_id: str) -> dict:
-    container = _doc_container(user, collection)
+    container = _doc_container(user, collection, doc_id)
     try:
         return container.read_item(item=doc_id, partition_key=doc_id)
     except cosmos_exceptions.CosmosResourceNotFoundError:
@@ -148,7 +138,7 @@ def _get_doc(user: UserContext, collection: str, doc_id: str) -> dict:
 
 def _mutate_doc(user: UserContext, collection: str, doc_id: str, mutate, retries: int = 5) -> dict:
     """Read-modify-write a document with optimistic concurrency (etag), retrying on conflict."""
-    container = _doc_container(user, collection)
+    container = _doc_container(user, collection, doc_id)
     for _ in range(retries):
         doc = container.read_item(item=doc_id, partition_key=doc_id)
         mutate(doc)
@@ -235,6 +225,7 @@ def finalize_upload(
     ocr_text: str | None = None,
 ) -> dict:
     """Verify an uploaded blob and record it on the document (idempotent)."""
+    cosmos_service.validate_attachment_id(attachment_id)
     for existing in list_attachments(user, collection, doc_id):
         if existing["id"] == attachment_id:
             return existing
@@ -307,6 +298,10 @@ def get_download_urls(
     user: UserContext, collection: str, doc_id: str, attachment_ids: list[str], expiry_minutes: int = 15
 ) -> list[dict]:
     """Read-only SAS download URLs (one per attachment) that name the file on download."""
+    if len(attachment_ids) > MAX_DOWNLOAD_URLS:
+        raise ValueError(f"at most {MAX_DOWNLOAD_URLS} attachments per call")
+    for attachment_id in attachment_ids:
+        cosmos_service.validate_attachment_id(attachment_id)
     expiry_minutes = _clamp_minutes(expiry_minutes)
     by_id = {a["id"]: a for a in list_attachments(user, collection, doc_id)}
     missing = [i for i in attachment_ids if i not in by_id]
@@ -341,6 +336,7 @@ def list_attachments(user: UserContext, collection: str, doc_id: str) -> list[di
 
 
 def _find_attachment(user: UserContext, collection: str, doc_id: str, attachment_id: str) -> dict:
+    cosmos_service.validate_attachment_id(attachment_id)
     for a in list_attachments(user, collection, doc_id):
         if a["id"] == attachment_id:
             return a

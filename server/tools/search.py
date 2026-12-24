@@ -5,6 +5,9 @@ from services import embeddings as embeddings_service
 from services.users import current_user
 
 
+MAX_SEARCH_LIMIT = 50
+
+
 def register(mcp: FastMCP) -> None:
     @mcp.tool
     def search(query: str, collection: str | None = None, limit: int = 10) -> list[dict]:
@@ -13,7 +16,10 @@ def register(mcp: FastMCP) -> None:
         Returns pointers, not full documents: {collection, id, snippet, score}.
         Follow up with get_document(collection, id) for the full record.
         collection: optionally restrict the search to one collection.
+        limit: 1-50 results (default 10).
         """
+        if not 1 <= limit <= MAX_SEARCH_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_SEARCH_LIMIT}")
         user = current_user()
         if collection is not None:
             cosmos_service.get_schema_doc(user, collection)

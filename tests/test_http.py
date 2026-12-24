@@ -12,10 +12,9 @@ CANON = "https://life-db.example.com"
 
 @pytest.fixture
 def http_env(monkeypatch):
-    monkeypatch.setenv("AUTH_MODE", "multi")
     monkeypatch.setenv("AUTHKIT_DOMAIN", "https://test-123.authkit.app")
     monkeypatch.setenv("MCP_BASE_URL", BASE)
-    monkeypatch.setenv("MCP_BEARER_TOKEN", "legacy-secret")
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "legacy-secret")  # no longer read by anything
 
 
 def make_app():
@@ -71,25 +70,36 @@ def test_server_identifies_itself_as_lifedb():
     assert re.search(r'FastMCP\(\s*"LifeDB"', main)
 
 
-def test_static_token_still_accepted_beside_authkit(http_env):
+def test_the_old_static_token_is_not_accepted(http_env):
     import asyncio
 
     provider = auth.get_auth_provider()
-    token = asyncio.run(provider.verify_token("legacy-secret"))
-    assert token is not None and token.claims["lifedb_owner"] is True
-    assert asyncio.run(provider.verify_token("wrong")) is None
+    assert asyncio.run(provider.verify_token("legacy-secret")) is None
+    _, app = make_app()
+    with TestClient(app) as c:
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Authorization": "Bearer legacy-secret"})
+    assert r.status_code == 401
 
 
-def test_static_mode_unchanged(monkeypatch):
-    monkeypatch.setenv("AUTH_MODE", "static")
-    monkeypatch.setenv("MCP_BEARER_TOKEN", "x")
-    assert isinstance(auth.get_auth_provider(), auth.StaticBearerTokenVerifier)
+def test_tokens_are_bound_to_this_servers_resource_url(http_env):
+    _, app = make_app()  # building the app is what binds the audience
+    from fastmcp.server.auth.providers.workos import AuthKitProvider
+
+    provider = auth.get_auth_provider()
+    assert isinstance(provider, AuthKitProvider)
+    provider.set_mcp_path("/mcp")
+    assert provider.token_verifier.audience == f"{CANON}/mcp"
+    assert provider.token_verifier.issuer == "https://test-123.authkit.app"
 
 
-def test_bad_auth_mode_rejected(monkeypatch):
-    monkeypatch.setenv("AUTH_MODE", "nope")
-    with pytest.raises(ValueError):
-        auth.get_auth_mode()
+def test_there_is_no_auth_mode_or_static_verifier_left():
+    assert not hasattr(auth, "StaticBearerTokenVerifier") and not hasattr(auth, "get_auth_mode")
+
+
+def test_sign_in_settings_are_required(monkeypatch):
+    monkeypatch.delenv("AUTHKIT_DOMAIN", raising=False)
+    with pytest.raises(KeyError):
+        auth.get_auth_provider()
 
 
 # --- Telegram webhook ----------------------------------------------------------
@@ -102,7 +112,6 @@ def webhook(monkeypatch):
     monkeypatch.setenv("COSMOS_ENDPOINT", fakes.endpoint("acct"))
     monkeypatch.setenv("CONTROL_DATABASE_NAME", "control")
     monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "hook-secret")
-    monkeypatch.delenv("MCP_TRANSPORT", raising=False)
     monkeypatch.setattr(cosmos, "get_client", lambda endpoint=None: fakes.FakeClient(endpoint))
     fakes.STORE[(fakes.endpoint("acct"), "control", "users")] = {"a": {"id": "a", "email": "a@x.com", "status": "active"}}
     import main
@@ -155,7 +164,6 @@ def test_webhook_is_rate_limited(webhook):
 
 @pytest.fixture
 def landing(monkeypatch):
-    monkeypatch.delenv("MCP_TRANSPORT", raising=False)
     monkeypatch.setenv("MCP_BASE_URL", "https://Life-DB.Example.com/")
     import main
 

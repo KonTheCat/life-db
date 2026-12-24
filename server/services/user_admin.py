@@ -72,6 +72,13 @@ def workos_create_user(email: str) -> tuple[str, bool]:
     """Create a verified WorkOS user. Returns (id, created_now); reuses an existing user with that email."""
     existing = workos_find_user(email)
     if existing:
+        # An unverified account may have been registered by someone who does not own the
+        # address; binding a record to it would hand them this user's data at sign-in.
+        if not existing.get("email_verified"):
+            raise UserError(
+                f"a WorkOS account for {email} already exists but its email is not verified; "
+                "delete it in WorkOS (or verify it yourself) before adding this user"
+            )
         return existing["id"], False
     return _workos("POST", "/user_management/users", json={"email": email, "email_verified": True})["id"], True
 

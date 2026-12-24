@@ -70,6 +70,9 @@ def register(mcp: FastMCP) -> None:
     ) -> dict:
         """Create a new collection with a schema.
 
+        collection: the name -- a letter first, then letters, digits, "_" or "-", at most
+        63 characters (e.g. "daily_logs").
+
         fields: {field_name: {"type": "string"|"number"|"boolean"|"array"|"object", "required": bool}}
         embed_fields: field names concatenated to build the search embedding (used once
         semantic search is wired up; harmless to set now).
@@ -83,6 +86,7 @@ def register(mcp: FastMCP) -> None:
                 f"'{collection}' is a reserved name (system containers, and anything starting "
                 "with '_', are off-limits for user collections)"
             )
+        cosmos_service.validate_collection_name(collection)
         _validate_field_defs(fields)
         user = current_user()
         container = cosmos_service.get_schemas_container(user)

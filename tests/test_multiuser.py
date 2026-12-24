@@ -11,6 +11,7 @@ from azure.storage.blob import StorageErrorCode
 from services import cosmos, export as export_service, notifications, provisioning, storage, telegram_link, users
 
 ACCOUNT = "acct"
+DUE = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
 RG = "rg"
 
 
@@ -126,23 +127,23 @@ def test_jwt_resolves_by_sub():
     assert ctx.user_id == "a" and ctx.database == "u-a"
 
 
-def test_static_token_resolves_to_owner_from_env():
-    ctx = users.resolve_token(token(owner=True))
-    assert ctx.user_id == "owner" and ctx.database == "owner-db" and ctx.telegram_chat_id == "owner-chat"
+def test_a_token_cannot_claim_ownership():
+    add_user("a")
+    claims = {"sub": "user_a", "lifedb_owner": True}
+    ctx = users.resolve_token(SimpleNamespace(claims=claims))
+    assert ctx.user_id == "a" and not ctx.is_owner  # only the owner role on the record counts
 
 
-def test_owner_record_overrides_env():
-    fakes.STORE[(fakes.endpoint(ACCOUNT), "control", "users")]["owner"] = record(
-        "owner", database="owner-db", timezone="Europe/Berlin"
-    )
-    assert users.resolve_token(token(owner=True)).timezone == "Europe/Berlin"
-
-
-def test_no_token_is_dev_owner_and_dev_user_override(monkeypatch):
-    assert users.resolve_token(None).user_id == "owner"
+def test_no_token_means_nobody_and_no_dev_identity_exists(monkeypatch):
     add_user("dev")
     monkeypatch.setenv("LIFEDB_DEV_USER", "dev")
-    assert users.resolve_token(None).user_id == "dev"
+    with pytest.raises(users.UserError, match="authentication required"):
+        users.resolve_token(None)
+
+
+def test_a_token_without_a_subject_resolves_to_nobody():
+    with pytest.raises(users.UserError, match="no subject"):
+        users.resolve_token(SimpleNamespace(claims={"email": "a@example.com", "email_verified": True}))
 
 
 def test_unknown_user_is_a_clean_error():
@@ -352,8 +353,8 @@ def test_notifications_isolated_and_routed_to_own_chat(monkeypatch):
     sent = []
     monkeypatch.setattr(notifications.telegram_service, "send_message", lambda chat, text: sent.append((chat, text)))
     monkeypatch.setattr(notifications.servicebus_service, "schedule_wakeup", lambda uid, nid, due: 1)
-    na = notifications.create_notification(a, "2030-01-01T00:00:00+00:00", "for a")
-    nb = notifications.create_notification(b, "2030-01-01T00:00:00+00:00", "for b")
+    na = notifications.create_notification(a, DUE, "for a")
+    nb = notifications.create_notification(b, DUE, "for b")
 
     assert [n["id"] for n in notifications.list_notifications(a)] == [na["id"]]
     with pytest.raises(ValueError, match="no notification"):
@@ -368,26 +369,24 @@ def test_notifications_isolated_and_routed_to_own_chat(monkeypatch):
 def test_wakeup_for_wrong_user_cannot_see_other_notification(monkeypatch):
     a, b = add_user("a"), add_user("b")
     monkeypatch.setattr(notifications.servicebus_service, "schedule_wakeup", lambda *a: 1)
-    na = notifications.create_notification(a, "2030-01-01T00:00:00+00:00", "x")
+    na = notifications.create_notification(a, DUE, "x")
     with pytest.raises(ValueError, match="no notification"):
         notifications.handle_wakeup("b", na["id"])
 
 
-def test_legacy_wakeup_without_user_id_goes_to_owner(monkeypatch):
-    owner = users.owner_from_env()
-    fakes.make_user_db(ACCOUNT, "owner-db")
+@pytest.mark.parametrize("user_id", [None, "", "owner", "nobody"])
+def test_wakeups_without_a_known_user_are_dropped(user_id, monkeypatch):
+    add_user("zz", roles=["owner"])
     sent = []
     monkeypatch.setattr(notifications.telegram_service, "send_message", lambda chat, text: sent.append(chat))
-    monkeypatch.setattr(notifications.servicebus_service, "schedule_wakeup", lambda *a: 1)
-    n = notifications.create_notification(owner, "2030-01-01T00:00:00+00:00", "old")
-    notifications.handle_wakeup(None, n["id"])
-    assert sent == ["owner-chat"]
+    result = notifications.handle_wakeup(user_id, "any-id")
+    assert result["action"].startswith("skipped") and sent == []
 
 
 def test_wakeup_for_disabled_user_is_dropped(monkeypatch):
     a = add_user("a")
     monkeypatch.setattr(notifications.servicebus_service, "schedule_wakeup", lambda *a: 1)
-    n = notifications.create_notification(a, "2030-01-01T00:00:00+00:00", "x")
+    n = notifications.create_notification(a, DUE, "x")
     users.update_record("a", status="disabled")
     assert notifications.handle_wakeup("a", n["id"])["action"].startswith("skipped")
 
@@ -395,7 +394,7 @@ def test_wakeup_for_disabled_user_is_dropped(monkeypatch):
 def test_no_telegram_marks_undeliverable(monkeypatch):
     a = add_user("a")
     monkeypatch.setattr(notifications.servicebus_service, "schedule_wakeup", lambda *a_: 1)
-    n = notifications.create_notification(a, "2030-01-01T00:00:00+00:00", "x")
+    n = notifications.create_notification(a, DUE, "x")
     users.update_record("a", telegram_chat_id=None)
     users.invalidate()
     result = notifications.handle_wakeup("a", n["id"])
@@ -406,10 +405,10 @@ def test_no_telegram_marks_undeliverable(monkeypatch):
 def test_schedule_requires_timezone_and_telegram_with_agent_readable_errors():
     no_tz = add_user("a", timezone=None)
     with pytest.raises(ValueError, match="update_profile"):
-        notifications.create_notification(no_tz, "2030-01-01T00:00:00+00:00", "x")
+        notifications.create_notification(no_tz, DUE, "x")
     no_chat = add_user("b", telegram_chat_id=None)
     with pytest.raises(ValueError, match="link_telegram"):
-        notifications.create_notification(no_chat, "2030-01-01T00:00:00+00:00", "x")
+        notifications.create_notification(no_chat, DUE, "x")
 
 
 # --- whoami ----------------------------------------------------------------------
@@ -431,10 +430,10 @@ def test_whoami_for_an_owner_role_user_flags_missing_email(tools):
     assert r["auth"] == "oauth access token" and r["email_claim_present"] is False and r["claim_names"] == ["sub"]
 
 
-def test_whoami_static_token_is_the_owner(tools, monkeypatch):
-    monkeypatch.setattr(users, "get_access_token", lambda: token(owner=True))
-    r = tools("whoami")
-    assert r["auth"] == "static token (owner)" and r["resolved_user"]["user_id"] == "owner"
+def test_whoami_without_a_token_is_refused(tools, monkeypatch):
+    monkeypatch.setattr(users, "get_access_token", lambda: None)
+    with pytest.raises(users.UserError, match="authentication required"):
+        tools("whoami")
 
 
 # --- attachments ---------------------------------------------------------------
@@ -481,16 +480,21 @@ def test_sas_uses_callers_container_and_download_expiry_is_capped(monkeypatch):
     assert seen == [("u-a", storage.MAX_DOWNLOAD_MINUTES)] * 2
 
 
-def test_sas_url_names_the_container(monkeypatch):
+def test_sas_is_signed_by_a_user_delegation_key_never_an_account_key(monkeypatch):
     client = MagicMock()
     client.account_name = "acct"
     client.url = "https://acct.blob.core.windows.net/"
-    client.credential = SimpleNamespace(account_key="a2V5" * 11)
+    client.credential = SimpleNamespace(account_key="a2V5" * 11)  # even if a key were present
     monkeypatch.setattr(storage, "_get_service_client", lambda: client)
+    monkeypatch.setattr(storage, "_get_delegation_key", lambda c, until: "DELEGATION-KEY")
+    signed = {}
+    monkeypatch.setattr(storage, "generate_blob_sas", lambda **kw: signed.update(kw) or "sig=1")
     from azure.storage.blob import BlobSasPermissions
 
     url, _ = storage.sas_url("u-a", "c/d/f", BlobSasPermissions(read=True), 5)
-    assert url.startswith("https://acct.blob.core.windows.net/u-a/c/d/f?")
+    assert url == "https://acct.blob.core.windows.net/u-a/c/d/f?sig=1"
+    assert signed["user_delegation_key"] == "DELEGATION-KEY" and "account_key" not in signed
+    assert signed["container_name"] == "u-a" and signed["blob_name"] == "c/d/f"
 
 
 # --- profile, time, telegram ----------------------------------------------------
@@ -568,13 +572,6 @@ def test_system_containers_match_infra():
     assert by_name["_search_index"].vector_embedding_policy.vector_embeddings[0].dimensions == 1536
 
 
-def test_owner_still_resolves_when_control_database_does_not_exist_yet():
-    # Prod safety: the app can be deployed with CONTROL_DATABASE_NAME set before infra/14 has run.
-    del fakes.STORE[(fakes.endpoint(ACCOUNT), "control", "users")]
-    ctx = users.resolve_token(token(owner=True))
-    assert ctx.user_id == "owner" and ctx.database == "owner-db"
-
-
 # --- owner role -----------------------------------------------------------------
 
 
@@ -583,22 +580,15 @@ def test_roles_come_from_the_record_and_default_to_none():
     assert add_user("b", roles=["owner"]).is_owner
 
 
-def test_pre_roles_owner_record_still_counts_as_owner():
-    # The record written before roles existed has the id 'owner' and no roles field.
-    assert users.context_from_record(record("owner")).is_owner
+def test_a_record_with_no_roles_is_never_an_owner_whatever_its_id():
+    assert not users.context_from_record(record("owner")).is_owner
     assert not users.context_from_record(record("someone")).is_owner
 
 
-def test_static_token_acts_as_whoever_holds_the_owner_role():
-    add_user("zz", roles=["owner"], database="the-real-db")
-    ctx = users.resolve_token(token(owner=True))
-    assert ctx.user_id == "zz" and ctx.database == "the-real-db"
-    assert users.resolve_token(None).user_id == "zz"  # local dev with no token too
-
-
-def test_queued_messages_for_the_legacy_owner_id_still_find_the_owner():
+def test_the_legacy_owner_id_is_just_an_unknown_user():
     add_user("zz", roles=["owner"])
-    assert users.load_user("owner").user_id == "zz"
+    with pytest.raises(users.UserError, match="unknown user"):
+        users.load_user("owner")
 
 
 ADMIN_TOOLS = {"list_users", "add_user", "disable_user", "enable_user", "delete_user", "whoami"}
@@ -636,12 +626,13 @@ class FakeWorkOS:
     def __init__(self):
         self.calls = []
         self.existing = {}
+        self.unverified = set()
 
     def __call__(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs.get("json") or kwargs.get("params")))
         if method == "GET" and path == "/user_management/users":
             email = kwargs["params"]["email"]
-            return {"data": [{"id": self.existing[email]}] if email in self.existing else []}
+            return {"data": [{"id": self.existing[email], "email_verified": email not in self.unverified}] if email in self.existing else []}
         if method == "POST" and path == "/user_management/users":
             return {"id": "user_new"}
         if method == "GET" and path.endswith("/sessions"):

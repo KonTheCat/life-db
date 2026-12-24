@@ -57,6 +57,7 @@ def _build_where_clause(filters: dict[str, dict] | None) -> tuple[str, list[dict
     return " AND ".join(clauses), params
 
 
+MAX_QUERY_LIMIT = 500
 _MAX_LISTED_ATTACHMENTS = 20
 
 
@@ -86,6 +87,7 @@ def register(mcp: FastMCP) -> None:
         If the collection's schema has `instructions` set, they're returned
         here as `_instructions` (not persisted).
         """
+        cosmos_service.validate_doc_id(id)
         user = current_user()
         schema = cosmos_service.get_schema_doc(user, collection)  # also guards against silently creating a container for a typo'd name
         container = cosmos_service.get_or_create_collection_container(user, collection)
@@ -119,7 +121,10 @@ def register(mcp: FastMCP) -> None:
         sort_by: field to order by; required if you need a deterministic "top N"
                  (e.g. most recent).
         sort_dir: "asc" or "desc" (default "desc"), only used with sort_by.
+        limit: 1-500 documents (default 50).
         """
+        if not 1 <= limit <= MAX_QUERY_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_QUERY_LIMIT}")
         user = current_user()
         cosmos_service.get_schema_doc(user, collection)  # also guards against silently creating a container for a typo'd name
         container = cosmos_service.get_or_create_collection_container(user, collection)
@@ -133,7 +138,7 @@ def register(mcp: FastMCP) -> None:
             if sort_dir not in ("asc", "desc"):
                 raise ValueError(f"sort_dir must be 'asc' or 'desc', got {sort_dir!r}")
             query += f" ORDER BY c.{sort_by} {sort_dir.upper()}"
-        query += f" OFFSET 0 LIMIT {int(limit)}"
+        query += f" OFFSET 0 LIMIT {limit}"
         return list(
             container.query_items(query=query, parameters=params, enable_cross_partition_query=True)
         )
@@ -147,10 +152,13 @@ def register(mcp: FastMCP) -> None:
         Updating an existing document (id given) is a partial merge — omitted
         fields keep their prior value. System fields (id, _schemaVersion,
         created_at, updated_at, attachments) are set by the server and ignored
-        if passed in `data`. If the collection's schema has `instructions` set,
+        if passed in `data`. A custom `id`, if you give one, is at most 255 characters
+        and may not contain slashes, backslashes, ? # % or control characters. If the collection's schema has `instructions` set,
         they're returned here as `_instructions` (not persisted) -- read them
         for formatting guidance or follow-up steps.
         """
+        if id is not None:
+            cosmos_service.validate_doc_id(id)
         user = current_user()
         schema = cosmos_service.get_schema_doc(user, collection)
         container = cosmos_service.get_or_create_collection_container(user, collection)
@@ -195,6 +203,7 @@ def register(mcp: FastMCP) -> None:
         would be orphaned in storage with no way left to find them). Then call
         this again.
         """
+        cosmos_service.validate_doc_id(id)
         user = current_user()
         schema = cosmos_service.get_schema_doc(user, collection)
         container = cosmos_service.get_or_create_collection_container(user, collection)

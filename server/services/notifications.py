@@ -9,6 +9,8 @@ from services.users import UserContext
 
 MAX_DELIVERY_ATTEMPTS = 5
 RETRY_BACKOFF_MINUTES = 2
+MAX_MESSAGE_CHARS = 4000
+MAX_HORIZON_YEARS = 100  # sanity bound only; Service Bus documents no scheduling horizon
 
 
 def _now_iso() -> str:
@@ -27,6 +29,16 @@ def create_notification(
         raise ValueError("only the 'telegram' channel is supported right now")
     require_timezone(user)
     require_telegram(user)
+    if not message or len(message) > MAX_MESSAGE_CHARS:  # Telegram refuses anything over 4096
+        raise ValueError(f"message must be 1-{MAX_MESSAGE_CHARS} characters")
+    try:
+        due = datetime.fromisoformat(due_at)
+    except (TypeError, ValueError):
+        raise ValueError(f"due_at must be an ISO 8601 timestamp, got {due_at!r}")
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    if due > datetime.now(timezone.utc) + timedelta(days=365 * MAX_HORIZON_YEARS):
+        raise ValueError(f"due_at is more than {MAX_HORIZON_YEARS} years away")
     doc = {
         "id": str(uuid.uuid4()),
         "item_ref": item_ref,
@@ -140,11 +152,10 @@ def handle_wakeup(user_id: str | None, notification_id: str) -> dict:
     updated transactionally, so a stale message doing nothing is expected,
     not an error.
 
-    Messages queued before multi-user support carry no user_id; they belong
-    to the owner.
+    A message without a user_id, or for an unknown one, is dropped.
     """
     try:
-        user = users_service.load_user(user_id or users_service.LEGACY_OWNER_ID)
+        user = users_service.load_user(user_id or "")
     except users_service.UserError as e:
         # Disabled or deleted user: retrying cannot help, so drop the message.
         return {"id": notification_id, "status": "unknown", "action": f"skipped ({e})"}

@@ -31,12 +31,9 @@ In short: collection creation is a deliberate, checked, one-way door (see
 schema registry is what keeps the AI from fragmenting the same data across
 lookalike collections over time.
 
-- **FastMCP server** (`server/main.py`) exposes tools over MCP. Transport is picked
-  at runtime via `MCP_TRANSPORT`:
-  - `stdio` (default) — Claude Desktop/Code launches the server as a subprocess.
-    No network exposure, no auth, zero extra setup. This is the normal local mode.
-  - `streamable-http` — used in production (Azure Container Apps), guarded by a
-    static bearer token. Same code path either way; only the transport flips.
+- **FastMCP server** (`server/main.py`) exposes tools over MCP, over streamable HTTP
+  only. Every request must carry an OAuth access token from WorkOS AuthKit, bound to
+  this server's URL; there is no stdio mode, no static token and no default identity.
 - **Cosmos DB for NoSQL** (serverless) is the store. `_schemas` holds one document
   per user-defined collection (field definitions, version) and doubles as the
   collection registry described above; `_notifications` holds reminder records.
@@ -59,8 +56,8 @@ lookalike collections over time.
   document. Downloads are always short-lived SAS links, never inline content.
 - **Secrets & auth**: prefer Azure AD / managed identity (`DefaultAzureCredential`)
   over static keys everywhere the SDK supports it — Cosmos, Storage, Key Vault,
-  OpenAI. Key Vault is only consulted when `MCP_TRANSPORT != stdio`; local `stdio`
-  dev reads everything from `.env`.
+  OpenAI. There are no key-based fallbacks. Key Vault holds the Telegram bot token,
+  the Telegram webhook secret and the WorkOS API key.
 - **Deployment**: one container image (`Dockerfile`), two entrypoints — the
   `mcp-server` App Service Web App (Always On, no cold start) and the
   event-triggered `notification-dispatcher` Container Apps Job — sharing the
@@ -77,7 +74,9 @@ notification delivery redesign.
 
 Each user gets their own Cosmos database and blob container, resolved from the
 caller's token in one place (`server/services/users.py`). Sign-in is WorkOS
-AuthKit (OAuth) beside the legacy static token. See
+AuthKit (OAuth) only. Every name or id a caller supplies that ends up in a Cosmos
+path is validated in `server/services/cosmos.py` (`tests/test_isolation.py` runs the
+real SDK against a fake gateway to prove nothing can leave the caller's database). See
 [docs/multi-user-runbook.md](docs/multi-user-runbook.md) for what is built and
 the manual rollout steps, and `admin/users.py` for adding, disabling, exporting
 and deleting users.
@@ -101,76 +100,22 @@ Dockerfile                 Single image; CMD runs the MCP server, the job
                             overrides the command to run dispatcher/run.py
 ```
 
-## Local startup
+## Local development
 
 Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
 
-1. **Install dependencies**
+```
+uv sync
+uv run pytest
+```
 
-   ```
-   uv sync
-   ```
+There is no local server mode: the server always requires an AuthKit token, so it is
+exercised through the tests, which run the tools against in-memory fakes and the real
+Cosmos SDK against a local fake gateway (`tests/fake_cosmos_http.py`). Behaviour that needs
+real Azure or a real sign-in is checked after deployment (a staging instance is planned).
 
-2. **Configure environment**
-
-   ```
-   cp .env.example .env
-   ```
-
-   Fill in the values you need. For plain local `stdio` use against real Azure
-   resources you'll need:
-   - `az login` (used implicitly via `DefaultAzureCredential` for Cosmos,
-     Storage, and Azure OpenAI — no keys needed unless you set `COSMOS_KEY` /
-     `AZURE_OPENAI_KEY` explicitly).
-   - `COSMOS_ENDPOINT`, `COSMOS_DATABASE_NAME` (a dev database, not prod).
-   - `AZURE_STORAGE_ACCOUNT_URL`, or set
-     `AZURE_STORAGE_CONNECTION_STRING=UseDevelopmentStorage=true` to run fully
-     offline against [Azurite](https://learn.microsoft.com/azure/storage/common/storage-use-azurite)
-     instead (note: Azurite falls back to shared-key SAS since it doesn't
-     support user-delegation SAS).
-   - `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` for
-     embeddings — optional if you don't need semantic search locally.
-   - `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` — optional, only needed to test
-     notification delivery.
-   - `SERVICE_BUS_NAMESPACE` / `SERVICE_BUS_QUEUE_NAME` — point at the `-dev`
-     queue, not prod, for local notification scheduling tests.
-   - Leave `MCP_TRANSPORT` unset/`stdio` for local use — no bearer token or
-     Key Vault needed.
-
-3. **Run the server directly** (sanity check outside Claude)
-
-   ```
-   uv run python server/main.py
-   ```
-
-   It will idle waiting for an MCP client on stdio; Ctrl+C to stop.
-
-4. **Point Claude Desktop/Code at it** — add to your MCP client config
-   (`claude_desktop_config.json` or equivalent):
-
-   ```json
-   {
-     "mcpServers": {
-       "personal-db": {
-         "command": "uv",
-         "args": ["run", "--directory", "/absolute/path/to/life-db", "python", "server/main.py"]
-       }
-     }
-   }
-   ```
-
-   Claude launches the server itself per conversation; no separate process to
-   manage.
-
-5. **Test the notification dispatcher locally** (optional, needs Service Bus
-   configured):
-
-   ```
-   uv run python dispatcher/run.py
-   ```
-
-   Pulls one message off the queue (if any is due) and delivers it; exits
-   immediately if the queue is empty ("no message available").
+`cp .env.example .env` is only needed for `admin/users.py` and `dispatcher/run.py`; run
+both under `az login`. See [docs/multi-user-runbook.md](docs/multi-user-runbook.md).
 
 ### Tests
 

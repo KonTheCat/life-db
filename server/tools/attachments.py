@@ -52,7 +52,7 @@ def register(mcp: FastMCP) -> None:
 
         Fetch them in your code-execution sandbox (curl -sS -o <filename> "<url>") instead of
         reading content inline, e.g. to combine several files into a PDF. Requires sandbox
-        network egress to *.blob.core.windows.net.
+        network egress to *.blob.core.windows.net. At most 50 attachment_ids per call.
         """
         return storage_service.get_download_urls(current_user(), collection, doc_id, attachment_ids, expiry_minutes)
 

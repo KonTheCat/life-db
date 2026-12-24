@@ -7,10 +7,9 @@ and `services/storage.py` require it as their first argument, so there is no
 way to obtain a container client without one.
 
 The control plane is a Cosmos database (`CONTROL_DATABASE_NAME`, container
-`users`, partition key `/id`) holding one record per user. When it is not
-configured (local dev, or the single-user deployment before multi-user is
-switched on) the owner's context is built from the legacy environment
-variables, so nothing changes for the existing deployment.
+`users`, partition key `/id`) holding one record per user. A request carries an
+OAuth access token (AuthKit); its `sub` selects the record. A request without a
+verified token resolves to nobody -- there is no default or local identity.
 """
 
 from __future__ import annotations
@@ -22,13 +21,11 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from azure.core import MatchConditions
 from azure.cosmos import exceptions as cosmos_exceptions
 from fastmcp.server.dependencies import get_access_token
 
-# Record id the single-user deployment used before roles existed. It survives as the
-# synthetic id of the environment-built context and as an alias for queued Service Bus
-# messages; who the owner *is* is decided by the "owner" role, not by this id.
-LEGACY_OWNER_ID = "owner"
+# Who the owner is is decided by this role on the user's record, nothing else.
 ROLE_OWNER = "owner"
 CONTROL_CONTAINER = "users"
 CACHE_SECONDS = 60
@@ -67,38 +64,15 @@ class UserContext:
         return (self.cosmos_endpoint, self.cosmos_account, self.cosmos_resource_group)
 
 
-# --- environment (legacy single-user) configuration -------------------------
-
-
-def control_plane_enabled() -> bool:
-    return bool(os.environ.get("CONTROL_DATABASE_NAME"))
-
-
 def _control_database_name() -> str:
-    return os.environ["CONTROL_DATABASE_NAME"]
-
-
-def owner_from_env() -> UserContext:
-    """The owner as described by the single-user environment variables."""
-    return UserContext(
-        user_id=LEGACY_OWNER_ID,
-        roles=(ROLE_OWNER,),
-        cosmos_endpoint=os.environ["COSMOS_ENDPOINT"],
-        cosmos_account=os.environ.get("COSMOS_ACCOUNT_NAME", ""),
-        cosmos_resource_group=os.environ.get("COSMOS_RESOURCE_GROUP", ""),
-        database=os.environ.get("COSMOS_DATABASE_NAME", "personaldb-dev"),
-        blob_container=os.environ.get("STORAGE_CONTAINER_NAME", "attachments"),
-        timezone=os.environ.get("USER_TIMEZONE") or None,
-        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID") or None,
-        subscription_id=os.environ.get("COSMOS_SUBSCRIPTION_ID"),
-    )
+    name = os.environ.get("CONTROL_DATABASE_NAME")
+    if not name:
+        raise RuntimeError("CONTROL_DATABASE_NAME is not set; the control-plane database is required")
+    return name
 
 
 def _roles_of(record: dict) -> tuple[str, ...]:
-    if "roles" in record:
-        return tuple(record["roles"] or ())
-    # A record written before roles existed: only the original owner record was ever made that way.
-    return (ROLE_OWNER,) if record.get("id") == LEGACY_OWNER_ID else ()
+    return tuple(record.get("roles") or ())
 
 
 def context_from_record(record: dict) -> UserContext:
@@ -158,12 +132,11 @@ def find_by_email(email: str) -> dict | None:
 
 
 def find_owner_record() -> dict | None:
-    """The record holding the owner role (the legacy `owner` id counts until it is re-keyed)."""
+    """The record holding the owner role."""
     try:
-        record = _query_one(
+        return _query_one(
             "SELECT * FROM c WHERE ARRAY_CONTAINS(c.roles, @v)", [{"name": "@v", "value": ROLE_OWNER}]
         )
-        return record or get_record(LEGACY_OWNER_ID)
     except cosmos_exceptions.CosmosResourceNotFoundError:
         return None  # the control database or container is not created yet
 
@@ -179,17 +152,38 @@ def list_records() -> list[dict]:
 
 
 def save_record(record: dict) -> dict:
+    """Create or overwrite a whole record. For changes to an existing one use mutate_record."""
     saved = _control_container().upsert_item(record)
     invalidate(record["id"])
     return saved
 
 
+def mutate_record(user_id: str, mutate, retries: int = 5) -> dict:
+    """Read-modify-write one record under optimistic concurrency.
+
+    The write only lands if nobody changed the record since it was read, so a user's own
+    update (profile, Telegram link) can never overwrite an owner's change such as disabling
+    the account with a stale copy. `mutate` receives the record and edits it in place.
+    """
+    container = _control_container()
+    for _ in range(retries):
+        record = get_record(user_id)
+        if record is None:
+            raise UserError(f"no user record '{user_id}'")
+        mutate(record)
+        try:
+            saved = container.replace_item(
+                item=user_id, body=record, etag=record["_etag"], match_condition=MatchConditions.IfNotModified
+            )
+        except cosmos_exceptions.CosmosAccessConditionFailedError:
+            continue
+        invalidate(user_id)
+        return saved
+    raise UserError("the account record is being changed concurrently; try again")
+
+
 def update_record(user_id: str, **fields: Any) -> dict:
-    record = get_record(user_id)
-    if record is None:
-        raise UserError(f"no user record '{user_id}'")
-    record.update(fields)
-    return save_record(record)
+    return mutate_record(user_id, lambda record: record.update(fields))
 
 
 def delete_record(user_id: str) -> None:
@@ -235,62 +229,47 @@ def _require_active(ctx: UserContext) -> UserContext:
 
 def load_user(user_id: str) -> UserContext:
     """Resolve a user by internal id (used by the dispatcher and the admin script)."""
-    if control_plane_enabled():
-        record = get_record(user_id)
-        if record is None and user_id == LEGACY_OWNER_ID:
-            # Reminders queued before the owner record was re-keyed still say "owner".
-            record = find_owner_record()
-        if record is not None:
-            return _require_active(context_from_record(record))
-    if user_id == LEGACY_OWNER_ID:
-        return owner_from_env()
-    raise UserError(f"unknown user '{user_id}'")
+    record = get_record(user_id)
+    if record is None:
+        raise UserError(f"unknown user '{user_id}'")
+    return _require_active(context_from_record(record))
 
 
-def _load_owner() -> UserContext:
-    if control_plane_enabled():
-        record = find_owner_record()
-        if record is not None:
-            return _require_active(context_from_record(record))
-    return owner_from_env()
-
-
-def resolve_owner() -> UserContext:
-    """The user the static token acts as: whoever holds the owner role."""
-    return _cached("role:owner", _load_owner)
+class _AlreadyBound(Exception):
+    pass
 
 
 def _resolve_workos_user(sub: str, email: str | None) -> UserContext:
-    if not control_plane_enabled():
-        raise UserError("multi-user is not configured on this server")
     record = find_by_workos_id(sub)
     if record is None and email:
         # First sign-in of an invited user whose record was created by email.
         pending = find_by_email(email)
         if pending is not None and not pending.get("workos_user_id"):
-            pending["workos_user_id"] = sub
-            if pending.get("status") == STATUS_INVITED:
-                pending["status"] = STATUS_ACTIVE
-            record = save_record(pending)
+
+            def bind(r: dict) -> None:
+                if r.get("workos_user_id"):  # someone bound it between our read and write
+                    raise _AlreadyBound
+                r["workos_user_id"] = sub
+                if r.get("status") == STATUS_INVITED:
+                    r["status"] = STATUS_ACTIVE
+
+            try:
+                record = mutate_record(pending["id"], bind)
+            except _AlreadyBound:
+                record = None
     if record is None:
         raise UserError("no life-db account exists for this sign-in; ask the administrator for an invitation")
     return _require_active(context_from_record(record))
 
 
 def resolve_token(token) -> UserContext:
-    """Turn an access token (or None) into a user context.
+    """Turn a verified access token into a user context, by its `sub`.
 
-    None means stdio / local dev: the identity named by LIFEDB_DEV_USER, or the
-    owner. A static-token caller is the owner. A JWT resolves by its `sub`.
+    There is no fallback: no token, or a token without a subject, is an error.
     """
     if token is None:
-        dev_user = os.environ.get("LIFEDB_DEV_USER")
-        if not dev_user:
-            return resolve_owner()
-        return _cached(f"dev:{dev_user}", lambda: load_user(dev_user))
+        raise UserError("authentication required")
     claims = getattr(token, "claims", None) or {}
-    if claims.get("lifedb_owner"):
-        return resolve_owner()
     sub = claims.get("sub")
     if not sub:
         raise UserError("token has no subject; cannot identify the user")

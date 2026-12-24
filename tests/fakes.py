@@ -46,9 +46,11 @@ class FakeContainer:
 
     def read_item(self, item, partition_key):
         try:
-            return copy.deepcopy(self.items[item])
+            doc = self.items[item]
         except KeyError:
             raise _not_found()
+        doc.setdefault("_etag", uuid.uuid4().hex)  # records seeded directly into STORE get a version too
+        return copy.deepcopy(doc)
 
     def _store(self, doc_id, body):
         body["_etag"] = uuid.uuid4().hex  # every write is a new version, as in Cosmos
@@ -61,8 +63,10 @@ class FakeContainer:
     def upsert_item(self, body):
         return self._store(body["id"], body)
 
-    def replace_item(self, item, body, **kwargs):
+    def replace_item(self, item, body, etag=None, match_condition=None, **kwargs):
         doc_id = item if isinstance(item, str) else item["id"]
+        if etag is not None and self.items.get(doc_id, {}).get("_etag") != etag:
+            raise exceptions.CosmosAccessConditionFailedError(message="etag mismatch")
         return self._store(doc_id, body)
 
     def delete_item(self, item, partition_key, etag=None, match_condition=None, **kwargs):

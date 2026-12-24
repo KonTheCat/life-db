@@ -9,8 +9,7 @@ privilege than the web app has, or happens once:
     uv run python admin/users.py disable friend@example.com
     uv run python admin/users.py enable friend@example.com
     uv run python admin/users.py delete friend@example.com
-    uv run python admin/users.py seed-owner
-    uv run python admin/users.py rekey-owner
+    uv run python admin/users.py seed-owner OWNER_EMAIL --database DB --blob-container NAME [--timezone TZ] [--workos-user-id ID]
     uv run python admin/users.py set-webhook https://<host>
 
 `add` here may create a new Cosmos account (needs MANAGED_IDENTITY_PRINCIPAL_ID); the
@@ -76,42 +75,33 @@ def cmd_delete(args) -> None:
     print(json.dumps(user_admin.delete_user(args.email, typed), indent=2))
 
 
-def cmd_seed_owner(_args) -> None:
-    """Write the owner's control-plane record from the current environment."""
+def cmd_seed_owner(args) -> None:
+    """Write the owner's control-plane record. Run once per deployment (production, staging).
+
+    The owner's database and blob container are named explicitly; nothing is created or
+    moved. The record binds to the WorkOS account at first sign-in, by verified email,
+    unless --workos-user-id is given.
+    """
     if users_service.find_owner_record():
         raise SystemExit("an owner record already exists")
-    ctx = users_service.owner_from_env()
     record = {
         "id": provisioning.new_database_name()[2:],
         "roles": [users_service.ROLE_OWNER],
-        "email": os.environ.get("OWNER_EMAIL"),
+        "email": args.email.strip().lower(),
         "tier": "shared",
-        "status": users_service.STATUS_ACTIVE,
-        "cosmos_endpoint": ctx.cosmos_endpoint,
-        "cosmos_account": ctx.cosmos_account,
-        "cosmos_resource_group": ctx.cosmos_resource_group,
-        "database": ctx.database,
-        "blob_container": ctx.blob_container,
-        "timezone": ctx.timezone,
-        "telegram_chat_id": ctx.telegram_chat_id,
-        "workos_user_id": os.environ.get("OWNER_WORKOS_USER_ID"),
+        "status": users_service.STATUS_ACTIVE if args.workos_user_id else users_service.STATUS_INVITED,
+        "cosmos_endpoint": os.environ["COSMOS_ENDPOINT"],
+        "cosmos_account": os.environ["COSMOS_ACCOUNT_NAME"],
+        "cosmos_resource_group": os.environ["COSMOS_RESOURCE_GROUP"],
+        "database": args.database,
+        "blob_container": args.blob_container,
+        "timezone": args.timezone,
+        "telegram_chat_id": None,
+        "workos_user_id": args.workos_user_id,
         "created_at": users_service.now_iso(),
     }
     users_service.save_record(record)
     print(f"owner record {record['id']} written (existing database and blob container; nothing moved)")
-
-
-def cmd_rekey_owner(_args) -> None:
-    """Give the owner record a normal user id and the owner role (it was keyed 'owner')."""
-    old = users_service.get_record(users_service.LEGACY_OWNER_ID)
-    if old is None:
-        raise SystemExit(f"no record with id '{users_service.LEGACY_OWNER_ID}': nothing to re-key")
-    record = {k: v for k, v in old.items() if not k.startswith("_")}
-    record["id"] = provisioning.new_database_name()[2:]
-    record["roles"] = [users_service.ROLE_OWNER]
-    users_service.save_record(record)  # the new record first, so the owner is never missing
-    users_service.delete_record(users_service.LEGACY_OWNER_ID)
-    print(f"owner re-keyed: {users_service.LEGACY_OWNER_ID} -> {record['id']} (database {record['database']} unchanged)")
 
 
 def cmd_set_webhook(args) -> None:
@@ -125,11 +115,11 @@ def cmd_set_webhook(args) -> None:
         json={"url": url, "secret_token": secret, "allowed_updates": ["message"]},
         timeout=15,
     )
-    r.raise_for_status()
+    if not r.is_success:  # never print the exception: its text carries the URL, and the URL the token
+        raise SystemExit(f"Telegram refused setWebhook (HTTP {r.status_code}): {r.text[:200].replace(token, '[redacted]')}")
     print(f"webhook set to {url}")
 
 
-NEEDS_CONTROL_PLANE = {cmd_add, cmd_list, cmd_disable, cmd_enable, cmd_delete, cmd_seed_owner, cmd_rekey_owner}
 
 
 def main() -> None:
@@ -150,8 +140,13 @@ def main() -> None:
         p.add_argument("email")
         p.set_defaults(fn=fn)
 
-    sub.add_parser("seed-owner").set_defaults(fn=cmd_seed_owner)
-    sub.add_parser("rekey-owner").set_defaults(fn=cmd_rekey_owner)
+    p = sub.add_parser("seed-owner")
+    p.add_argument("email")
+    p.add_argument("--database", required=True)
+    p.add_argument("--blob-container", required=True)
+    p.add_argument("--timezone")
+    p.add_argument("--workos-user-id")
+    p.set_defaults(fn=cmd_seed_owner)
 
     p = sub.add_parser("set-webhook")
     p.add_argument("base_url")
@@ -159,7 +154,7 @@ def main() -> None:
 
     args = parser.parse_args()
     keyvault.bootstrap_env({})
-    if args.fn in NEEDS_CONTROL_PLANE and not users_service.control_plane_enabled():
+    if args.fn is not cmd_set_webhook and not os.environ.get("CONTROL_DATABASE_NAME"):
         raise SystemExit("CONTROL_DATABASE_NAME is not set")
     try:
         args.fn(args)

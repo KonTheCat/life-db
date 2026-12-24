@@ -8,15 +8,15 @@ are live in production at `https://lifedb.konthecat.com`; tests are in
 
 - Every request resolves to one user record in the control plane (Cosmos database
   `lifedb-control`, container `users`). OAuth tokens map by `sub`; an invited record
-  binds by *verified* email on first sign-in.
+  binds by *verified* email on first sign-in. No token resolves to nobody.
 - **Roles live on the record** (`roles: ["owner"]`), not in the token and not in the
-  record id. The static bearer token acts as whoever holds the owner role. There is one
-  owner; only `admin/users.py seed-owner` / `rekey-owner` can create one.
-- A record keyed `owner` with no `roles` field (the pre-roles layout) still counts as
-  the owner, and queued reminders addressed to the id `owner` still find the owner.
-  `rekey-owner` moves such a record to a normal id with the role.
-- With `CONTROL_DATABASE_NAME` unset (local dev) the owner is built from the old
-  environment variables.
+  record id. There is one owner; only `admin/users.py seed-owner` can create one. A
+  record with no `roles` is never an owner, whatever its id.
+- Updates to a record are optimistic-concurrency (etag) writes, so a user changing their
+  profile can never overwrite the owner disabling their account.
+- Tool errors: the ones written for the agent (`ValueError` and subclasses) are shown;
+  anything else (Cosmos, ARM, storage failures) is masked. Each user is limited to 120
+  calls a minute.
 
 ## Tools by audience
 
@@ -64,7 +64,7 @@ The owner can always pull data straight from Azure.
 
 `admin/users.py` remains for what the app must not do or only happens once:
 `add --tier dedicated` / new Cosmos accounts (needs `MANAGED_IDENTITY_PRINCIPAL_ID`),
-`seed-owner`, `rekey-owner`, `set-webhook`. It also offers `add/list/disable/enable/delete`,
+`seed-owner` (run once per deployment, with the owner's database and blob container named explicitly), `set-webhook`. It also offers `add/list/disable/enable/delete`,
 sharing the tools' code. Run it under `az login` with the server's environment
 (`COSMOS_ENDPOINT`, `CONTROL_DATABASE_NAME`, ...).
 
@@ -72,7 +72,7 @@ sharing the tools' code. Run it under `az login` with the server's environment
 
 | Item | Where |
 | --- | --- |
-| `AUTH_MODE` (`static` / `multi` / `oauth`) | `services/auth.py` |
+| Sign-in (AuthKit only), audience binding | `services/auth.py` |
 | Control-plane store, `UserContext`, roles, 60 s cache | `services/users.py`, `infra/14-control-plane.sh` |
 | Per-user routing | `services/cosmos.py`, `storage.py`, `embeddings.py`, `notifications.py`, `tools/` |
 | Provisioning, placement | `services/provisioning.py`, `cosmos.ensure_capacity` (450 hard stop) |
@@ -82,9 +82,14 @@ sharing the tools' code. Run it under `az login` with the server's environment
 
 ## Still to do
 
-- **Phase 4**: client matrix (claude.ai web, desktop, mobile; Claude Code is untested),
-  connector swap, invite the first real user, retire the static path after two stable
-  weeks (`AUTH_MODE=oauth`, delete `mcp-bearer-token`).
+- **Deploy step for removing the static token**: after deploying, delete the Key Vault
+  secret `mcp-bearer-token` and the stale app settings `AUTH_MODE`, `MCP_TRANSPORT`,
+  `COSMOS_DATABASE_NAME`, `USER_TIMEZONE`, `TELEGRAM_CHAT_ID`, `MCP_BEARER_TOKEN`.
+  Reminders queued under the old `owner` id are dropped; re-create them.
+- **Rotate the Telegram bot token** (BotFather `/revoke`, update Key Vault
+  `telegram-bot-token`, re-run `admin/users.py set-webhook`): it was readable by any user
+  through a failed delivery's error text until this change.
+- **Phase 4**: client matrix (claude.ai web, desktop, mobile; Claude Code is untested).
 - **Phase 5**: confirm Cosmos backup mode and blob soft delete (delete relies on them),
   alerts at 400 resources per account and on 401 bursts, remove key-based fallbacks.
 - Set `MANAGED_IDENTITY_PRINCIPAL_ID` before the first `add` that must create an account.
