@@ -4,6 +4,46 @@ Tracks the plan "life-db multi-user plan (AuthKit, Claude-first)". Phases 0, 1 a
 are live in production at `https://lifedb.konthecat.com`; tests are in
 `tests/test_multiuser.py` and `tests/test_http.py`.
 
+## Environments: dev and prod
+
+| | prod | dev |
+| --- | --- | --- |
+| Claude connector | LifeDB | LifeDB Dev |
+| URL | `https://lifedb.konthecat.com/mcp` | `https://lifedb-dev.konthecat.com/mcp` |
+| Resource group | `lifedb` | `lifedb-dev` |
+| WorkOS environment | Production | Dev (its AuthKit domain still says `staging`) |
+| Telegram | `lifedbnotifications_bot` | its own bot |
+
+`LIFEDB_ENV` (`dev` or `prod`) selects the environment everywhere. The infra scripts refuse to
+run without it. On the server it sets the name, the instructions Claude receives, the landing
+page banner and a `[DEV]` prefix on tool descriptions and Telegram messages (`server/services/environment.py`); unset
+means prod, and an unknown value stops the server.
+
+Only the App Service plan, the container registry and the DNS zone are shared. The dev identity
+has no role on production resources.
+
+**Release:** images are tagged by commit and `latest` is not used.
+
+```
+LIFEDB_ENV=dev  ./infra/deploy.sh          # build this commit, run it on dev
+LIFEDB_ENV=prod ./infra/deploy.sh          # promote the same image
+LIFEDB_ENV=prod ./infra/deploy.sh <tag>    # roll back
+```
+
+**Creating dev** (Git Bash, under `az login`):
+
+1. Set the dev bot's `TELEGRAM_BOT_USERNAME` in `infra/00-vars.sh`.
+2. `LIFEDB_ENV=dev ./infra/provision.sh`
+3. Key Vault `lifedb-dev-kv`: set `telegram-bot-token`, `telegram-webhook-secret` (random) and
+   `workos-api-key` (from WorkOS Dev). Restart the web app, which reads them at startup.
+4. WorkOS Dev: the MCP resource must be exactly `https://lifedb-dev.konthecat.com/mcp`.
+5. `LIFEDB_ENV=dev ./infra/admin.sh seed-owner EMAIL --database personaldb --blob-container attachments --timezone TZ`
+6. `LIFEDB_ENV=dev ./infra/admin.sh set-webhook https://lifedb-dev.konthecat.com`
+7. In Claude, add the connector with the name **LifeDB Dev**.
+
+**Removing dev:** delete the resource group `lifedb-dev` and the DNS records `lifedb-dev` and
+`asuid.lifedb-dev`. The Key Vault name stays reserved until its soft-delete period ends.
+
 ## Who is who
 
 - Every request resolves to one user record in the control plane (Cosmos database
@@ -65,8 +105,9 @@ The owner can always pull data straight from Azure.
 `admin/users.py` remains for what the app must not do or only happens once:
 `add --tier dedicated` / new Cosmos accounts (needs `MANAGED_IDENTITY_PRINCIPAL_ID`),
 `seed-owner` (run once per deployment, with the owner's database and blob container named explicitly), `set-webhook`. It also offers `add/list/disable/enable/delete`,
-sharing the tools' code. Run it under `az login` with the server's environment
-(`COSMOS_ENDPOINT`, `CONTROL_DATABASE_NAME`, ...).
+sharing the tools' code. Run it under `az login`
+through `LIFEDB_ENV=dev|prod ./infra/admin.sh <command>`, which sets that environment's
+configuration and ignores any local `.env`.
 
 ## Where things are
 

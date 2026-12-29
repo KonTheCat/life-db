@@ -26,6 +26,7 @@ keyvault.bootstrap_env(
     }
 )
 
+from services import environment  # noqa: E402
 from services.auth import get_auth_provider  # noqa: E402
 from services.telegram_link import RateLimiter  # noqa: E402
 
@@ -58,13 +59,18 @@ class UserLoggingMiddleware(Middleware):
         return await call_next(context)
 
 
-mcp = FastMCP("LifeDB", auth=get_auth_provider(), middleware=[UserLoggingMiddleware()], mask_error_details=True)
+mcp = FastMCP(
+    environment.display_name(),
+    instructions=environment.server_instructions(),
+    auth=get_auth_provider(),
+    middleware=[UserLoggingMiddleware()],
+    mask_error_details=True,
+)
 
 
-@mcp.tool
 def ping(message: str = "pong") -> str:
     """Echo a message back. Used to confirm the server is reachable end-to-end."""
-    return f"LifeDB says: {message}"
+    return f"{environment.display_name()} says: {message}"
 
 
 from tools import (  # noqa: E402  (after load_dotenv, before tool registration)
@@ -81,6 +87,7 @@ from tools import (  # noqa: E402  (after load_dotenv, before tool registration)
 from tools.registrar import ToolRegistrar  # noqa: E402
 
 _registrar = ToolRegistrar(mcp)
+_registrar.tool(ping)
 for _module in (schema, documents, search, notifications, profile, export, admin, attachments, time_tool):
     _module.register(_registrar)
 
@@ -100,6 +107,12 @@ _LANDING_HEADERS = {
 }
 
 
+_DEV_BANNER = (
+    '<p role="note" style="margin:0;padding:10px 16px;text-align:center;font-weight:600;'
+    'background:#b45309;color:#fff">Development instance: test data only, may be wiped at any time.</p>'
+)
+
+
 @mcp.custom_route("/", methods=["GET", "HEAD"])
 async def landing_page(request: Request) -> HTMLResponse:
     """What LifeDB is, how to get access and how to connect it."""
@@ -107,6 +120,8 @@ async def landing_page(request: Request) -> HTMLResponse:
 
     base = canonical_url(os.environ.get("MCP_BASE_URL") or str(request.base_url))
     page = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    page = page.replace("{{SERVER_NAME}}", html.escape(environment.display_name()))
+    page = page.replace("{{ENV_BANNER}}", _DEV_BANNER if environment.is_dev() else "")
     page = page.replace("{{CONNECTOR_URL}}", html.escape(f"{base}/mcp"))
     # The host Claude's sandbox must be allowed to reach: where upload/download links point.
     storage_host = urlsplit(os.environ.get("AZURE_STORAGE_ACCOUNT_URL", "")).hostname or "*.blob.core.windows.net"

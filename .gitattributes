@@ -1,0 +1,2 @@
+# Git Bash runs the infra scripts; CRLF breaks them.
+*.sh text eol=lf

@@ -182,7 +182,7 @@ def create_account(name: str, resource_group: str, location: str, principal_id: 
         _az(
             "cosmosdb", "create", "--name", name, "--resource-group", resource_group,
             "--locations", f"regionName={location}", "failoverPriority=0", "isZoneRedundant=false",
-            "--capabilities", "EnableServerless", "--kind", "GlobalDocumentDB",
+            "--capabilities", "EnableServerless", "EnableNoSQLVectorSearch", "--kind", "GlobalDocumentDB",
         )  # fmt: skip
     info = json.loads(_az("cosmosdb", "show", "--name", name, "--resource-group", resource_group, "-o", "json"))
     # Data plane: built-in Cosmos DB Built-in Data Contributor.

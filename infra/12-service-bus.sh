@@ -32,7 +32,6 @@ create_queue() {
 }
 
 create_queue "$SERVICE_BUS_QUEUE"
-create_queue "$SERVICE_BUS_QUEUE_DEV"
 
 echo "== Grant self (for local dev) Azure Service Bus Data Owner =="
 SELF_ID=$(az ad signed-in-user show --query id -o tsv)

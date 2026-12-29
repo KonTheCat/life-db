@@ -63,11 +63,9 @@ def test_resource_is_named_lifedb_in_metadata(http_env):
 
 
 def test_server_identifies_itself_as_lifedb():
-    import re
-    from pathlib import Path
+    import main
 
-    main = (Path(__file__).parent.parent / "server" / "main.py").read_text(encoding="utf-8")
-    assert re.search(r'FastMCP\(\s*"LifeDB"', main)
+    assert main.mcp.name == "LifeDB" and main.mcp.instructions is None
 
 
 def test_the_old_static_token_is_not_accepted(http_env):

@@ -1,69 +1,89 @@
 #!/usr/bin/env bash
 # Shared variables, sourced by every infra script.
+#
+# LIFEDB_ENV chooses the deployment and has no default, so nothing ever lands on
+# production by omission:
+#
+#   LIFEDB_ENV=dev  ./infra/deploy.sh
+#   LIFEDB_ENV=prod ./infra/deploy.sh
+#
+# dev and prod share only the App Service plan, the container registry and the DNS zone.
+# Data, secrets, identity, queue, bot and sign-in are separate, and the dev identity has
+# no role on anything in the production resource group.
 set -euo pipefail
+
+# Git Bash rewrites arguments like /id or /subscriptions/... into Windows paths; stop it.
+export MSYS_NO_PATHCONV=1
 
 export SUBSCRIPTION_ID="a7edb0c9-d49d-4c7c-a3d7-776c14e253d2"
 export LOCATION="eastus2"
-export RESOURCE_GROUP="lifedb"
 
-# Azure OpenAI (embeddings, plan §3)
-export AZURE_OPENAI_ACCOUNT="lifedb-openai"
-export AZURE_OPENAI_EMBEDDING_DEPLOYMENT="text-embedding-3-small"
+# --- Shared by both environments ---------------------------------------------
 
-# Cosmos DB
-export COSMOS_ACCOUNT="lifedb"
-export COSMOS_DATABASE="personaldb"
-
-# Dev-only Cosmos database, used for local testing (build phase 2).
-# Same serverless account as production, kept as a separate database so
-# local schema/CRUD experiments never touch prod data.
-export COSMOS_DEV_DATABASE="personaldb-dev"
-
-# Container Apps (used from build phase 8 onward)
-# ACR is shared across projects -- billed a small fixed daily rate regardless
-# of usage, unlike everything else here, so it lives in the cross-project
-# shared-global RG instead of lifedb. Everything else in this section has no
-# fixed idle cost (Consumption Container Apps env, pay-per-GB Log Analytics).
+# ACR and the App Service plan bill a fixed rate regardless of usage, so they are shared
+# across projects and live in shared-global. ACR names are globally unique across Azure.
 export ACR_RESOURCE_GROUP="shared-global"
-# ACR names are globally unique across all of Azure, not just this
-# subscription -- "sharedacreastus2" was already taken by someone else.
 export ACR_NAME="sharedacra7edb0c9"
-export LOG_ANALYTICS_WORKSPACE="lifedb-logs"
-export CONTAINERAPPS_ENV="lifedb-env"
-export CONTAINER_APP_JOB="notification-dispatcher"
+export IMAGE_REPOSITORY="lifedb/mcp-server"
+export APP_SERVICE_PLAN_RESOURCE_GROUP="shared-global"
+export APP_SERVICE_PLAN="shared-linux-asp-west-us-3"
+export DNS_RESOURCE_GROUP="publicdns"
+export DNS_ZONE="konthecat.com"
 
-# mcp-server web app (build phase 9 onward). Moved off Container Apps to
-# App Service so Always On avoids cold starts without paying for an
-# always-warm Container App replica -- runs on a Basic B1 Linux plan shared
-# across projects (same cost-sharing pattern as ACR_RESOURCE_GROUP above).
-export WEB_APP_RESOURCE_GROUP="lifedb"
-export WEB_APP="lifedb"
+# --- Same name in both environments (inside separate accounts) ---------------
 
-# Service Bus (notification wake-up scheduling, replaces the cron dispatcher --
-# see service-bus-notifications-plan.md). Basic tier, two queues on one
-# namespace mirroring the Cosmos personaldb/personaldb-dev split.
-export SERVICE_BUS_NAMESPACE="lifedb-bus"
+export AZURE_OPENAI_EMBEDDING_DEPLOYMENT="text-embedding-3-small"
+export COSMOS_DATABASE="personaldb"        # the owner's own database
+export CONTROL_DATABASE="lifedb-control"   # one record per user
 export SERVICE_BUS_QUEUE="notifications"
-export SERVICE_BUS_QUEUE_DEV="notifications-dev"
+export STORAGE_CONTAINER="attachments"     # the owner's own blob container
 
-# Storage
-export STORAGE_ACCOUNT="lifedbstor"
-export STORAGE_CONTAINER="attachments"
+# --- Per environment ----------------------------------------------------------
 
-# Key Vault
-export KEY_VAULT="lifedb-kv"
+case "${LIFEDB_ENV:-}" in
+  prod)
+    export RESOURCE_GROUP="lifedb"
+    export AZURE_OPENAI_ACCOUNT="lifedb-openai"
+    export COSMOS_ACCOUNT="lifedb"
+    export LOG_ANALYTICS_WORKSPACE="lifedb-logs"
+    export CONTAINERAPPS_ENV="lifedb-env"
+    export CONTAINER_APP_JOB="notification-dispatcher"
+    export WEB_APP="lifedb"
+    export SERVICE_BUS_NAMESPACE="lifedb-bus"
+    export STORAGE_ACCOUNT="lifedbstor"
+    export KEY_VAULT="lifedb-kv"
+    export MANAGED_IDENTITY="lifedb-identity"
+    export DNS_LABEL="lifedb"
+    export AUTHKIT_DOMAIN="https://virtuous-map-63.authkit.app"                # WorkOS Production
+    export TELEGRAM_BOT_USERNAME="lifedbnotifications_bot"
+    ;;
+  dev)
+    export RESOURCE_GROUP="lifedb-dev"
+    export AZURE_OPENAI_ACCOUNT="lifedb-dev-openai"
+    export COSMOS_ACCOUNT="lifedb-dev"
+    export LOG_ANALYTICS_WORKSPACE="lifedb-dev-logs"
+    export CONTAINERAPPS_ENV="lifedb-dev-env"
+    export CONTAINER_APP_JOB="notification-dispatcher-dev"
+    export WEB_APP="lifedb-dev"
+    export SERVICE_BUS_NAMESPACE="lifedb-dev-bus"
+    export STORAGE_ACCOUNT="lifedbdevstor"
+    export KEY_VAULT="lifedb-dev-kv"
+    export MANAGED_IDENTITY="lifedb-dev-identity"
+    export DNS_LABEL="lifedb-dev"
+    export AUTHKIT_DOMAIN="https://transcendent-vase-89-staging.authkit.app"   # WorkOS Dev (was named Staging, hence the domain)
+    # The dev bot's @username, without the @. A bot has one webhook, so never prod's bot.
+    export TELEGRAM_BOT_USERNAME="lifedbdev_notifications_bot"
+    ;;
+  *)
+    echo "set LIFEDB_ENV to 'dev' or 'prod', e.g. LIFEDB_ENV=dev $0" >&2
+    exit 1
+    ;;
+esac
+export LIFEDB_ENV
 
-# Managed identity
-export MANAGED_IDENTITY="lifedb-identity"
+export WEB_APP_RESOURCE_GROUP="$RESOURCE_GROUP"
+export PUBLIC_HOST="$DNS_LABEL.$DNS_ZONE"
+export MCP_BASE_URL="https://$PUBLIC_HOST"
 
-# Non-secret app config (secrets themselves live in Key Vault, see infra/07)
-export TELEGRAM_CHAT_ID="5113962030"
-export USER_TIMEZONE="America/New_York"
-
-# Multi-user (plan: life-db multi-user plan). Control-plane database in the
-# owner's Cosmos account; AuthKit domain and public base URL are set per
-# environment (see infra/13-web-app.sh, which refuses to run without them).
-export CONTROL_DATABASE="lifedb-control"
-export AUTHKIT_DOMAIN="${AUTHKIT_DOMAIN:-}"
-export MCP_BASE_URL="${MCP_BASE_URL:-}"
-export TELEGRAM_BOT_USERNAME="${TELEGRAM_BOT_USERNAME:-}"
+# Stderr, so scripts whose stdout is captured (build-image.sh) stay clean.
+echo "== Target: $LIFEDB_ENV (resource group $RESOURCE_GROUP) ==" >&2

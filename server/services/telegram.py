@@ -2,6 +2,8 @@ import os
 
 import httpx
 
+from services import environment
+
 
 class TelegramError(Exception):
     """A failed delivery, described without anything that identifies the bot.
@@ -16,6 +18,7 @@ def send_message(chat_id: str, text: str) -> None:
     """Send a message to one chat. The bot token is the single shared secret;
     each user is identified only by the chat id stored on their record."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
+    text = environment.label(text)
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
         response = httpx.post(url, json={"chat_id": chat_id, "text": text}, timeout=15.0)

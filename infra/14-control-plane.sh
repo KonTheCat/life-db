@@ -2,8 +2,6 @@
 # Control plane for multi-user (plan Phase 1): a Cosmos database holding one
 # record per user, in the owner's existing account. Idempotent.
 set -euo pipefail
-# Git Bash rewrites arguments like /id into C:/Program Files/Git/id; stop it.
-export MSYS_NO_PATHCONV=1
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./00-vars.sh
 
@@ -25,4 +23,4 @@ else
     --database-name "$CONTROL_DATABASE" --name users --partition-key-path "/id"
 fi
 
-echo "== Done. Next: run 'uv run python admin/users.py seed-owner' to write the owner record. =="
+echo "== Done. Next: run 'infra/admin.sh seed-owner' to write the owner record. =="

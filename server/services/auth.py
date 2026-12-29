@@ -1,6 +1,8 @@
 import os
 from urllib.parse import urlsplit
 
+from services import environment
+
 
 def canonical_url(url: str) -> str:
     """Lowercase scheme and host, no trailing slash, no fragment: the form Claude
@@ -19,5 +21,5 @@ def get_auth_provider():
     return AuthKitProvider(
         authkit_domain=os.environ["AUTHKIT_DOMAIN"],
         base_url=canonical_url(os.environ["MCP_BASE_URL"]),
-        resource_name="LifeDB",
+        resource_name=environment.display_name(),
     )

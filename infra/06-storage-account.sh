@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Blob storage for attachments (plan §6). Idempotent (check-then-create).
-# lifedbstor already existed in the lifedb resource group (pre-dating this
-# script) -- this just confirms it and ensures the attachments container.
+# The container is managed through ARM (container-rm), which needs no data-plane role.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./00-vars.sh
@@ -15,19 +14,24 @@ else
     --resource-group "$RESOURCE_GROUP" \
     --location "$LOCATION" \
     --sku Standard_LRS \
-    --kind StorageV2
+    --kind StorageV2 \
+    --min-tls-version TLS1_2 \
+    --allow-shared-key-access false \
+    --allow-blob-public-access false -o none
+  az storage account blob-service-properties update \
+    --account-name "$STORAGE_ACCOUNT" --resource-group "$RESOURCE_GROUP" \
+    --enable-delete-retention true --delete-retention-days 7 -o none
 fi
 
 echo "== Container: $STORAGE_CONTAINER (private, AAD auth) =="
-if az storage container show \
-    --account-name "$STORAGE_ACCOUNT" --name "$STORAGE_CONTAINER" \
-    --auth-mode login &>/dev/null; then
+if az storage container-rm show \
+    --storage-account "$STORAGE_ACCOUNT" --resource-group "$RESOURCE_GROUP" \
+    --name "$STORAGE_CONTAINER" &>/dev/null; then
   echo "container exists, skipping create"
 else
-  az storage container create \
-    --account-name "$STORAGE_ACCOUNT" --name "$STORAGE_CONTAINER" \
-    --public-access off \
-    --auth-mode login
+  az storage container-rm create \
+    --storage-account "$STORAGE_ACCOUNT" --resource-group "$RESOURCE_GROUP" \
+    --name "$STORAGE_CONTAINER" --public-access off -o none
 fi
 
 echo "== Done. Blob endpoint: =="

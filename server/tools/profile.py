@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastmcp import FastMCP
 
-from services import telegram_link
+from services import environment, telegram_link
 from services import users as users_service
 from services.users import current_user
 
@@ -32,6 +32,7 @@ def _whoami() -> dict:
         claims = getattr(token, "claims", None) or {}
         auth = "oauth access token"
     result: dict = {
+        "environment": environment.current(),
         "auth": auth,
         "sub": claims.get("sub"),
         "email_claim_present": "email" in claims,

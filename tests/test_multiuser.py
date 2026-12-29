@@ -427,6 +427,7 @@ def test_whoami_for_an_owner_role_user_flags_missing_email(tools):
     add_user("a", roles=["owner"])
     r = tools.as_("user_a")("whoami")
     assert r["resolved_user"] == {"user_id": "a", "email": "a@example.com", "roles": ["owner"]}
+    assert r["environment"] == "prod"
     assert r["auth"] == "oauth access token" and r["email_claim_present"] is False and r["claim_names"] == ["sub"]
 
 

@@ -13,13 +13,15 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./00-vars.sh
 
-IMAGE="$(az acr show --name "$ACR_NAME" --resource-group "$ACR_RESOURCE_GROUP" --query loginServer -o tsv)/lifedb/mcp-server:latest"
+: "${IMAGE_TAG:?set IMAGE_TAG to an existing image tag (infra/build-image.sh prints one)}"
+IMAGE="$(az acr show --name "$ACR_NAME" --resource-group "$ACR_RESOURCE_GROUP" --query loginServer -o tsv)/$IMAGE_REPOSITORY:$IMAGE_TAG"
 IDENTITY_ID=$(az identity show --name "$MANAGED_IDENTITY" --resource-group "$RESOURCE_GROUP" --query id -o tsv)
 IDENTITY_CLIENT_ID=$(az identity show --name "$MANAGED_IDENTITY" --resource-group "$RESOURCE_GROUP" --query clientId -o tsv)
 KEY_VAULT_URL=$(az keyvault show --name "$KEY_VAULT" --resource-group "$RESOURCE_GROUP" --query properties.vaultUri -o tsv)
 COSMOS_ENDPOINT=$(az cosmosdb show --name "$COSMOS_ACCOUNT" --resource-group "$RESOURCE_GROUP" --query documentEndpoint -o tsv)
 
 ENV_VARS=(
+  "LIFEDB_ENV=$LIFEDB_ENV"
   "AZURE_CLIENT_ID=$IDENTITY_CLIENT_ID"
   "AZURE_KEY_VAULT_URL=$KEY_VAULT_URL"
   "COSMOS_ENDPOINT=$COSMOS_ENDPOINT"

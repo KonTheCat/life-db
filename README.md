@@ -62,8 +62,9 @@ lookalike collections over time.
   `mcp-server` App Service Web App (Always On, no cold start) and the
   event-triggered `notification-dispatcher` Container Apps Job — sharing the
   same image and managed identity. Infra is plain Azure CLI scripts under
-  [infra/](infra/) (`00`–`13`, run in order; `infra/deploy.sh` rebuilds the
-  image and rolls it out to both), not Terraform/Bicep.
+  [infra/](infra/), not Terraform/Bicep. `LIFEDB_ENV=dev|prod` selects the deployment
+  and is required; `infra/provision.sh` creates an environment and `infra/deploy.sh`
+  rolls out an image, to dev first and then the same image to prod.
 
 See [life-db-plan.md](life-db-plan.md) for the full original build plan (resource
 list, RBAC roles, tool surface) and
@@ -112,10 +113,11 @@ uv run pytest
 There is no local server mode: the server always requires an AuthKit token, so it is
 exercised through the tests, which run the tools against in-memory fakes and the real
 Cosmos SDK against a local fake gateway (`tests/fake_cosmos_http.py`). Behaviour that needs
-real Azure or a real sign-in is checked after deployment (a staging instance is planned).
+real Azure or a real sign-in is checked on the dev instance ("LifeDB Dev"), see
+[docs/multi-user-runbook.md](docs/multi-user-runbook.md#environments-dev-and-prod).
 
-`cp .env.example .env` is only needed for `admin/users.py` and `dispatcher/run.py`; run
-both under `az login`. See [docs/multi-user-runbook.md](docs/multi-user-runbook.md).
+`cp .env.example .env` is only needed to run `dispatcher/run.py` by hand, under `az login`.
+Run `admin/users.py` through `LIFEDB_ENV=dev|prod ./infra/admin.sh`, which ignores `.env`. See [docs/multi-user-runbook.md](docs/multi-user-runbook.md).
 
 ### Tests
 

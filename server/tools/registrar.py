@@ -10,9 +10,12 @@ to read; `ToolRegistrar` turns exactly those into `ToolError`s, which FastMCP pa
 from __future__ import annotations
 
 import functools
+import inspect
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+
+from services import environment
 
 
 class ToolRegistrar:
@@ -30,6 +33,9 @@ class ToolRegistrar:
                 except ValueError as e:  # includes UserError, SchemaValidationError, CapacityError
                     raise ToolError(str(e)) from e
 
+            # Both deployments offer the same tools, so in dev each description says so: it is
+            # the one thing the model is certain to see when it picks a tool.
+            kwargs["description"] = environment.label(kwargs.get("description") or inspect.getdoc(f) or "")
             return self._mcp.tool(wrapper, **kwargs)
 
         return decorate(fn) if fn is not None else decorate

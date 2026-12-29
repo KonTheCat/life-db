@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>LifeDB: a database Claude builds and keeps for you</title>
+<title>{{SERVER_NAME}}: a database Claude builds and keeps for you</title>
 <meta name="description" content="LifeDB is a personal database for Claude. Claude designs the structure, stores your notes, tasks and files, recalls them by meaning, and reminds you on Telegram. Invite only.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23131a2b'/%3E%3Cellipse cx='16' cy='9' rx='9' ry='3.5' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3Cpath d='M7 9v14c0 2 4 3.5 9 3.5s9-1.5 9-3.5V9' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3Cpath d='M7 16c0 2 4 3.5 9 3.5s9-1.5 9-3.5' fill='none' stroke='%237aa2ff' stroke-width='2'/%3E%3C/svg%3E">
 <style>
@@ -158,6 +158,7 @@
 </style>
 </head>
 <body>
+{{ENV_BANNER}}
 <div class="wrap">
 
   <header class="top">
@@ -165,7 +166,7 @@
       <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--accent)" aria-hidden="true">
         <ellipse cx="16" cy="9" rx="9" ry="3.5"/><path d="M7 9v14c0 2 4 3.5 9 3.5s9-1.5 9-3.5V9"/><path d="M7 16c0 2 4 3.5 9 3.5s9-1.5 9-3.5"/>
       </svg>
-      LifeDB
+      {{SERVER_NAME}}
     </div>
     <nav>
       <a class="hide-sm" href="#what">What it does</a>
@@ -241,7 +242,7 @@
         </li>
         <li>
           <h3>Add LifeDB to Claude</h3>
-          <p>In Claude, open <strong>Customize → Connectors → Add custom connector</strong>, name it <code>LifeDB</code> and paste this server URL:</p>
+          <p>In Claude, open <strong>Customize → Connectors → Add custom connector</strong>, name it <code>{{SERVER_NAME}}</code> and paste this server URL:</p>
           <div class="urlbox">
             <code id="url">{{CONNECTOR_URL}}</code>
             <button type="button" id="copy">Copy</button>
