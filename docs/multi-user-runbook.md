@@ -123,10 +123,7 @@ configuration and ignores any local `.env`.
 
 ## Still to do
 
-- **Deploy step for removing the static token**: after deploying, delete the Key Vault
-  secret `mcp-bearer-token` and the stale app settings `AUTH_MODE`, `MCP_TRANSPORT`,
-  `COSMOS_DATABASE_NAME`, `USER_TIMEZONE`, `TELEGRAM_CHAT_ID`, `MCP_BEARER_TOKEN`.
-  Reminders queued under the old `owner` id are dropped; re-create them.
+- Reminders queued under the old `owner` id are dropped; re-create them.
 - **Rotate the Telegram bot token** (BotFather `/revoke`, update Key Vault
   `telegram-bot-token`, re-run `admin/users.py set-webhook`): it was readable by any user
   through a failed delivery's error text until this change.

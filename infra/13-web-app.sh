@@ -6,10 +6,6 @@
 # (shared, in shared-global like ACR) is provisioned outside this script; the
 # site is created here if missing, then the container, identity and env vars
 # are configured on top. infra/16 gives it its public hostname.
-#
-# Superseded the mcp-server Container App from infra/10-container-app.sh --
-# see infra/10-container-app.sh's header for why that one still exists
-# (kept for reference / rollback, not run by deploy.sh anymore).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source ./00-vars.sh
